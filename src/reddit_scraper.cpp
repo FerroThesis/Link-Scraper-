@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <map>
 #include <set>
 #include <thread>
 #include <unordered_map>
@@ -96,6 +97,7 @@ void RedditScraper::collect_from_comment(
     const std::string& post_title,
     const std::string& subreddit,
     const std::string& post_permalink,
+    std::unordered_map<std::string, PostContext>& post_contexts,
     std::vector<GroupLinkResult>& candidates,
     int& comments_scanned) {
     if (!comment_node.is_object()) return;
@@ -112,11 +114,21 @@ void RedditScraper::collect_from_comment(
     const std::string& comment_permalink = data.get("permalink").as_string();
     const std::string& comment_sub = data.get("subreddit").as_string();
     const std::string& link_title = data.get("link_title").as_string();
+    const std::string& link_id = data.get("link_id").as_string();
     std::int64_t score = data.get("score").as_int(0);
 
     std::string effective_sub = comment_sub.empty() ? subreddit : comment_sub;
     std::string effective_title = post_title.empty() ? link_title : post_title;
     std::string effective_permalink = comment_permalink.empty() ? post_permalink : comment_permalink;
+
+    if (!link_id.empty()) {
+        auto ctx_it = post_contexts.find(link_id);
+        if (ctx_it != post_contexts.end()) {
+            if (effective_title.empty()) effective_title = ctx_it->second.title;
+            if (effective_sub.empty()) effective_sub = ctx_it->second.subreddit;
+            if (effective_permalink.empty()) effective_permalink = ctx_it->second.permalink;
+        }
+    }
 
     if (!body.empty() && body != "[deleted]" && body != "[removed]") {
         auto links = deobfuscator_.extract(body);
@@ -146,6 +158,7 @@ void RedditScraper::collect_from_comment(
             effective_title,
             effective_sub,
             effective_permalink,
+            post_contexts,
             candidates,
             unused_posts,
             comments_scanned,
@@ -158,6 +171,7 @@ void RedditScraper::collect_from_listing(
     const std::string& fallback_post_title,
     const std::string& fallback_subreddit,
     const std::string& fallback_permalink,
+    std::unordered_map<std::string, PostContext>& post_contexts,
     std::vector<GroupLinkResult>& candidates,
     int& posts_scanned,
     int& comments_scanned,
@@ -182,6 +196,7 @@ void RedditScraper::collect_from_listing(
                 fallback_post_title,
                 fallback_subreddit,
                 fallback_permalink,
+                post_contexts,
                 candidates,
                 comments_scanned);
         } else if (kind == "t3") {
@@ -193,7 +208,14 @@ void RedditScraper::collect_from_listing(
             const std::string& sub = pdata.get("subreddit").as_string();
             const std::string& permalink = pdata.get("permalink").as_string();
             const std::string& author = pdata.get("author").as_string();
+            const std::string& fullname = pdata.get("name").as_string();
+            const std::string& post_id = pdata.get("id").as_string();
             std::int64_t score = pdata.get("score").as_int(0);
+
+            std::string key = fullname.empty() && !post_id.empty() ? ("t3_" + post_id) : fullname;
+            if (!key.empty()) {
+                post_contexts[key] = PostContext{title, sub, permalink};
+            }
 
             if (!permalink.empty()) {
                 post_permalinks.push_back(permalink);
@@ -331,15 +353,30 @@ ScrapeReport RedditScraper::scan_json(const JsonValue& root, const ScrapeOptions
 
     std::vector<GroupLinkResult> raw_candidates;
     std::vector<std::string> unused_permalinks;
+    std::unordered_map<std::string, PostContext> post_contexts;
 
     if (root.is_object()) {
         collect_from_listing(
-            root, "", "", "", raw_candidates,
+            root, "", "", "", post_contexts, raw_candidates,
             report.posts_scanned, report.comments_scanned, unused_permalinks);
     } else if (root.is_array()) {
+        std::string fallback_title;
+        std::string fallback_sub;
+        std::string fallback_permalink;
         for (const auto& elem : root.as_array()) {
+            const JsonValue& children = elem.get("data").get("children");
+            if (children.is_array() && !children.as_array().empty()) {
+                const JsonValue& first = children.as_array().front();
+                if (first.get("kind").as_string() == "t3") {
+                    const JsonValue& pd = first.get("data");
+                    fallback_title = pd.get("title").as_string();
+                    fallback_sub = pd.get("subreddit").as_string();
+                    fallback_permalink = pd.get("permalink").as_string();
+                }
+            }
             collect_from_listing(
-                elem, "", "", "", raw_candidates,
+                elem, fallback_title, fallback_sub, fallback_permalink,
+                post_contexts, raw_candidates,
                 report.posts_scanned, report.comments_scanned, unused_permalinks);
         }
     }

@@ -37,6 +37,8 @@ add_executable(link_scraper
 target_link_libraries(link_scraper PRIVATE scraper_core)
 if(MSVC)
     target_compile_options(link_scraper PRIVATE /W4 /utf-8 /EHsc)
+else()
+    target_compile_options(link_scraper PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 add_executable(link_scraper_tests
@@ -45,6 +47,8 @@ add_executable(link_scraper_tests
 target_link_libraries(link_scraper_tests PRIVATE scraper_core)
 if(MSVC)
     target_compile_options(link_scraper_tests PRIVATE /W4 /utf-8 /EHsc)
+else()
+    target_compile_options(link_scraper_tests PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 add_test(NAME LinkScraperUnitTests COMMAND link_scraper_tests)

@@ -416,6 +416,56 @@ void test_oauth_and_arctic_shift_formats() {
     if (!oauth_report.results.empty()) {
         check(oauth_report.results[0].telegram_url == "https://t.me/+OAuthPythonGrp1", "OAuth2 extracted group link");
     }
+
+    // Comment inherits keyword context from parent t3 post title in [PostListing, CommentListing] thread JSON
+    const std::string inherited_ctx_json = R"([
+      {
+        "kind": "Listing",
+        "data": {
+          "children": [
+            {
+              "kind": "t3",
+              "data": {
+                "name": "t3_p99",
+                "title": "Any C++ Telegram study groups?",
+                "selftext": "",
+                "url": "https://www.reddit.com/r/cpp/comments/p99/",
+                "subreddit": "cpp",
+                "permalink": "/r/cpp/comments/p99/",
+                "author": "op",
+                "score": 10
+              }
+            }
+          ]
+        }
+      },
+      {
+        "kind": "Listing",
+        "data": {
+          "children": [
+            {
+              "kind": "t1",
+              "data": {
+                "author": "helper",
+                "body": "Join here: hxxps://t[.]me/+InheritedGroup1",
+                "score": 5,
+                "permalink": "/r/cpp/comments/p99/comment/1/",
+                "replies": ""
+              }
+            }
+          ]
+        }
+      }
+    ])";
+    ScrapeOptions no_verify_opts;
+    no_verify_opts.query = "C++";
+    no_verify_opts.verify_groups = false;
+    ScrapeReport inherited_report = scraper.scan_json(JsonValue::parse(inherited_ctx_json), no_verify_opts);
+    check(inherited_report.results.size() == 1, "Comment inherits keyword context from parent post title");
+    if (!inherited_report.results.empty()) {
+        check(inherited_report.results[0].telegram_url == "https://t.me/+InheritedGroup1",
+              "Inherited context group URL matches");
+    }
 }
 
 }  // namespace

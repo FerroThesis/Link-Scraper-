@@ -6,6 +6,7 @@
 #include "link_scraper/telegram_classifier.hpp"
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace link_scraper {
@@ -68,6 +69,12 @@ public:
     ScrapeReport scan_json(const JsonValue& root, const ScrapeOptions& options);
 
 private:
+    struct PostContext {
+        std::string title;
+        std::string subreddit;
+        std::string permalink;
+    };
+
     IHttpClient& http_;
     LinkDeobfuscator deobfuscator_;
 
@@ -76,6 +83,7 @@ private:
         const std::string& fallback_post_title,
         const std::string& fallback_subreddit,
         const std::string& fallback_permalink,
+        std::unordered_map<std::string, PostContext>& post_contexts,
         std::vector<GroupLinkResult>& candidates,
         int& posts_scanned,
         int& comments_scanned,
@@ -86,6 +94,7 @@ private:
         const std::string& post_title,
         const std::string& subreddit,
         const std::string& post_permalink,
+        std::unordered_map<std::string, PostContext>& post_contexts,
         std::vector<GroupLinkResult>& candidates,
         int& comments_scanned);
 

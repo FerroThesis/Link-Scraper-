@@ -1,0 +1,54 @@
+[
+  {
+    "kind": "Listing",
+    "data": {
+      "children": [
+        {
+          "kind": "t3",
+          "data": {
+            "title": "Any C++ Telegram study groups?",
+            "selftext": "Looking for an active C++ group.",
+            "url": "https://www.reddit.com/r/cpp/comments/sample1/",
+            "subreddit": "cpp",
+            "permalink": "/r/cpp/comments/sample1/any_cpp_telegram_study_groups/",
+            "author": "sample_op",
+            "score": 18
+          }
+        }
+      ]
+    }
+  },
+  {
+    "kind": "Listing",
+    "data": {
+      "children": [
+        {
+          "kind": "t1",
+          "data": {
+            "author": "helper1",
+            "body": "Join here: hxxps://t[.]me/+CppGroupInvite99",
+            "score": 11,
+            "permalink": "/r/cpp/comments/sample1/comment/1/",
+            "replies": {
+              "kind": "Listing",
+              "data": {
+                "children": [
+                  {
+                    "kind": "t1",
+                    "data": {
+                      "author": "helper2",
+                      "body": "Channel only: https://t.me/s/cpp_channel",
+                      "score": 2,
+                      "permalink": "/r/cpp/comments/sample1/comment/2/",
+                      "replies": ""
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+]

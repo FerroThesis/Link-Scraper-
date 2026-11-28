@@ -1,0 +1,55 @@
+name: C++ Build and Tests
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            build_type: Release
+            exe_ext: .exe
+          - os: windows-latest
+            build_type: Debug
+            exe_ext: .exe
+          - os: ubuntu-latest
+            build_type: Release
+            exe_ext: ""
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+
+      - name: Build
+        run: cmake --build build --config ${{ matrix.build_type }} --parallel
+
+      - name: Run unit tests (CTest)
+        run: ctest --test-dir build -C ${{ matrix.build_type }} --output-on-failure
+
+      - name: CLI smoke test (--help and fixture scan)
+        shell: bash
+        run: |
+          BIN="./build/link_scraper${{ matrix.exe_ext }}"
+          if [ ! -f "$BIN" ]; then
+            BIN="./build/${{ matrix.build_type }}/link_scraper${{ matrix.exe_ext }}"
+          fi
+          "$BIN" --help
+          OUT=$("$BIN" --input-file tests/sample_reddit_thread.json -q "C++" --no-verify --json)
+          echo "$OUT"
+          echo "$OUT" | grep -q "https://t.me/+CppGroupInvite99"
+          if echo "$OUT" | grep -q "t.me/s/cpp_channel"; then
+            echo "ERROR: Channel preview URL leaked into group output"
+            exit 1
+          fi
