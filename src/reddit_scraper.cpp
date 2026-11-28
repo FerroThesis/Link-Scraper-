@@ -381,9 +381,22 @@ std::string RedditScraper::acquire_oauth_token(
     }
 }
 
-ScrapeReport RedditScraper::scan_json(const JsonValue& root, const ScrapeOptions& options) {
+ScrapeReport RedditScraper::scan_json(
+    const JsonValue& root,
+    const ScrapeOptions& options,
+    int progress_base,
+    int progress_span) {
     ScrapeReport report;
     report.query = options.query;
+
+    auto emit_progress = [&](int rel_pct, std::string_view stage) {
+        if (!options.on_progress) return;
+        int clamped = std::clamp(rel_pct, 0, 100);
+        int overall = progress_base + (progress_span * clamped) / 100;
+        options.on_progress(std::clamp(overall, 0, 100), stage);
+    };
+
+    emit_progress(5, "Parsing posts and comments...");
 
     std::vector<GroupLinkResult> raw_candidates;
     std::vector<std::string> unused_permalinks;
@@ -421,7 +434,20 @@ ScrapeReport RedditScraper::scan_json(const JsonValue& root, const ScrapeOptions
     std::unordered_map<std::string, VerificationResult> verify_cache;
     std::unordered_map<std::string, GroupLinkResult> best_by_url;
 
+    std::size_t total_cands = raw_candidates.size();
+    std::size_t cand_idx = 0;
     for (auto& cand : raw_candidates) {
+        ++cand_idx;
+        if (total_cands > 0) {
+            int sub_pct = 15 + static_cast<int>((cand_idx * 75) / total_cands);
+            std::string stage = options.verify_groups
+                                    ? ("Verifying Telegram group links (" + std::to_string(cand_idx) +
+                                       "/" + std::to_string(total_cands) + ")...")
+                                    : ("Filtering candidates (" + std::to_string(cand_idx) +
+                                       "/" + std::to_string(total_cands) + ")...");
+            emit_progress(sub_pct, stage);
+        }
+
         const ExtractedLink link = cand.extracted_link;
 
         if (!TelegramClassifier::passes_static_group_filter(link, options.verify_groups)) {
@@ -492,12 +518,23 @@ ScrapeReport RedditScraper::scan_json(const JsonValue& root, const ScrapeOptions
         report.results.resize(static_cast<std::size_t>(options.max_results));
     }
 
+    emit_progress(100, "Done.");
     return report;
 }
 
 ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
     ScrapeReport report;
     report.query = options.query;
+
+    int last_pct = -1;
+    auto report_pct = [&](int pct, std::string_view stage) {
+        if (!options.on_progress) return;
+        int clamped = std::clamp(pct, 0, 100);
+        if (clamped < last_pct) clamped = last_pct;
+        last_pct = clamped;
+        options.on_progress(clamped, stage);
+    };
+    report_pct(0, "Starting search...");
 
     std::string bearer = acquire_oauth_token(options, report.warnings);
     std::string reddit_host = bearer.empty() ? "https://www.reddit.com" : "https://oauth.reddit.com";
@@ -521,6 +558,28 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
                         (options.source == "auto" && bearer.empty());
     bool use_arctic_shift = (options.source == "arctic-shift") ||
                             (options.source == "auto" && bearer.empty());
+
+    std::vector<std::string> archive_subs = options.subreddits;
+    if (archive_subs.empty()) {
+        archive_subs = {"TelegramGroups", "Telegram", "TelegramChannels"};
+    }
+
+    int planned_search_reqs = 0;
+    if (use_reddit_direct) {
+        planned_search_reqs += options.subreddits.empty()
+                                   ? 4
+                                   : static_cast<int>(options.subreddits.size()) * 3;
+    }
+    if (use_pullpush) planned_search_reqs += 3;
+    if (use_arctic_shift) planned_search_reqs += static_cast<int>(archive_subs.size()) * 2;
+    if (planned_search_reqs <= 0) planned_search_reqs = 1;
+    int completed_search_reqs = 0;
+
+    auto advance_search_progress = [&](std::string_view stage) {
+        ++completed_search_reqs;
+        int pct = std::min(40, (completed_search_reqs * 40) / planned_search_reqs);
+        report_pct(pct, stage);
+    };
 
     if (use_reddit_direct) {
         std::vector<std::string> search_queries;
@@ -556,8 +615,12 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
         std::set<std::string> seen_permalinks;
         std::vector<std::string> post_permalinks;
 
-        for (const auto& url : endpoints) {
+        for (std::size_t ei = 0; ei < endpoints.size(); ++ei) {
+            const auto& url = endpoints[ei];
+            report_pct(last_pct, "Querying Reddit search (" + std::to_string(ei + 1) + "/" +
+                                     std::to_string(endpoints.size()) + ")...");
             HttpResponse resp = http_.get(url, reddit_headers);
+            advance_search_progress("Querying Reddit search...");
             if (!resp.ok()) {
                 report.warnings.push_back("Reddit search failed (" + std::to_string(resp.status_code) +
                                           "): " + (resp.error.empty() ? url : resp.error));
@@ -591,10 +654,18 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
             sleep_politely();
         }
 
+        int total_crawl = options.max_posts > 0
+                              ? std::min(options.max_posts, static_cast<int>(post_permalinks.size()))
+                              : static_cast<int>(post_permalinks.size());
         int crawled = 0;
         for (const auto& permalink : post_permalinks) {
             if (options.max_posts > 0 && crawled >= options.max_posts) break;
             ++crawled;
+            if (total_crawl > 0) {
+                report_pct(40 + (crawled * 25) / total_crawl,
+                           "Crawling Reddit thread comments (" + std::to_string(crawled) + "/" +
+                               std::to_string(total_crawl) + ")...");
+            }
 
             std::string comment_url = reddit_host + permalink + ".json?limit=500&raw_json=1";
             if (reddit_host == "https://www.reddit.com" &&
@@ -642,11 +713,15 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
                 url_encode(options.query + " telegram") + sub_param + "&size=25"
         };
 
-        for (const auto& url : pp_urls) {
-            HttpResponse resp = http_.get(url);
+        for (std::size_t pi = 0; pi < pp_urls.size(); ++pi) {
+            report_pct(last_pct, "Querying PullPush (" + std::to_string(pi + 1) + "/" +
+                                     std::to_string(pp_urls.size()) + ")...");
+            HttpResponse resp = http_.get(pp_urls[pi]);
+            advance_search_progress("Querying PullPush...");
             if (!resp.ok()) {
                 if (resp.status_code == 429) {
                     report.warnings.push_back("PullPush rate-limited (429); continuing with Arctic Shift.");
+                    completed_search_reqs += static_cast<int>(pp_urls.size() - pi - 1);
                     break;
                 }
                 report.warnings.push_back("PullPush query failed (" + std::to_string(resp.status_code) + ")");
@@ -670,17 +745,15 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
 
     // Arctic Shift: subreddit-scoped post/comment search + comment tree lookup by link_id
     if (use_arctic_shift) {
-        std::vector<std::string> archive_subs = options.subreddits;
-        if (archive_subs.empty()) {
-            archive_subs = {"TelegramGroups", "Telegram", "TelegramChannels"};
-        }
         std::set<std::string> post_ids_to_crawl;
 
         for (const auto& sub : archive_subs) {
+            report_pct(last_pct, "Querying Arctic Shift r/" + sub + " posts...");
             std::string p_url =
                 "https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=" +
                 url_encode(sub) + "&title=" + url_encode(options.query) + "&limit=10";
             HttpResponse p_resp = http_.get(p_url);
+            advance_search_progress("Querying Arctic Shift r/" + sub + " posts...");
             if (p_resp.ok()) {
                 try {
                     JsonValue parsed = JsonValue::parse(p_resp.body);
@@ -704,10 +777,12 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
             }
             sleep_politely();
 
+            report_pct(last_pct, "Querying Arctic Shift r/" + sub + " comments...");
             std::string c_url =
                 "https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=" +
                 url_encode(sub) + "&body=" + url_encode(options.query) + "&limit=10";
             HttpResponse c_resp = http_.get(c_url);
+            advance_search_progress("Querying Arctic Shift r/" + sub + " comments...");
             if (c_resp.ok()) {
                 try {
                     JsonValue parsed = JsonValue::parse(c_resp.body);
@@ -729,10 +804,18 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
         }
 
         // Crawl comments belonging to matched Arctic Shift posts via link_id
+        int total_crawl = options.max_posts > 0
+                              ? std::min(options.max_posts, static_cast<int>(post_ids_to_crawl.size()))
+                              : static_cast<int>(post_ids_to_crawl.size());
         int crawled = 0;
         for (const auto& pid : post_ids_to_crawl) {
             if (options.max_posts > 0 && crawled >= options.max_posts) break;
             ++crawled;
+            if (total_crawl > 0) {
+                report_pct(40 + (crawled * 25) / total_crawl,
+                           "Crawling post comments (" + std::to_string(crawled) + "/" +
+                               std::to_string(total_crawl) + ")...");
+            }
 
             std::string tree_url =
                 "https://arctic-shift.photon-reddit.com/api/comments/search?link_id=" +
@@ -755,6 +838,8 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
         }
     }
 
+    report_pct(65, "Processing collected posts and comments...");
+
     JsonArray root_list;
     if (!combined_children.empty()) {
         JsonObject data_obj;
@@ -770,7 +855,7 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
         root_list.emplace_back(std::move(archive_obj));
     }
 
-    ScrapeReport final_report = scan_json(JsonValue(std::move(root_list)), options);
+    ScrapeReport final_report = scan_json(JsonValue(std::move(root_list)), options, 65, 35);
     final_report.warnings.insert(
         final_report.warnings.end(),
         report.warnings.begin(),

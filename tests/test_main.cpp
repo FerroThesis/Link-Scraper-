@@ -498,7 +498,19 @@ void test_oauth_and_arctic_shift_formats() {
         arch_opts.source = "arctic-shift";
         arch_opts.request_delay_ms = 0;
 
+        std::vector<int> pcts;
+        arch_opts.on_progress = [&](int pct, std::string_view) {
+            pcts.push_back(pct);
+        };
+
         ScrapeReport arch_report = arch_scraper.search(arch_opts);
+        check(!pcts.empty() && pcts.front() == 0 && pcts.back() == 100,
+              "Progress callback starts at 0% and finishes at 100%");
+        bool monotonic = true;
+        for (std::size_t i = 1; i < pcts.size(); ++i) {
+            if (pcts[i] < pcts[i - 1]) monotonic = false;
+        }
+        check(monotonic, "Progress percentages are monotonic");
         check(arch_report.results.size() == 1, "Arctic Shift post + link_id comment crawl returned 1 group link");
         if (!arch_report.results.empty()) {
             check(arch_report.results[0].telegram_url == "https://t.me/+ArcticLinkId99",

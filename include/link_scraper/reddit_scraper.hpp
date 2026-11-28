@@ -5,11 +5,14 @@
 #include "link_scraper/json.hpp"
 #include "link_scraper/telegram_classifier.hpp"
 
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace link_scraper {
+
+using ProgressCallback = std::function<void(int percent, std::string_view stage)>;
 
 struct ScrapeOptions {
     std::string query;
@@ -25,6 +28,7 @@ struct ScrapeOptions {
     std::string reddit_client_id;         // Optional Reddit OAuth2 app client ID
     std::string reddit_client_secret;     // Optional Reddit OAuth2 app client secret
     std::string reddit_bearer_token;      // Optional pre-acquired Reddit OAuth2 bearer token
+    ProgressCallback on_progress;         // Optional progress callback (0..100, stage text)
 };
 
 struct GroupLinkResult {
@@ -66,7 +70,11 @@ public:
 
     // Scans an already-fetched Reddit JSON payload (Listing or [PostListing, CommentListing] array)
     // using the same deobfuscation, keyword scoring, and group filtering pipeline.
-    ScrapeReport scan_json(const JsonValue& root, const ScrapeOptions& options);
+    ScrapeReport scan_json(
+        const JsonValue& root,
+        const ScrapeOptions& options,
+        int progress_base = 0,
+        int progress_span = 100);
 
 private:
     struct PostContext {

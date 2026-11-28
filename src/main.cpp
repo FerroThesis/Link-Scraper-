@@ -3,8 +3,10 @@
 #include "link_scraper/reddit_scraper.hpp"
 #include "link_scraper/telegram_classifier.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -35,6 +37,7 @@ void print_usage(const char* prog) {
               << "      --client-secret <sec>   Reddit OAuth2 client secret (or REDDIT_CLIENT_SECRET)\n"
               << "      --token <bearer>        Pre-acquired Reddit OAuth2 bearer token (or REDDIT_BEARER_TOKEN)\n"
               << "      --input-file <path>     Scan a local Reddit JSON file instead of querying Reddit\n"
+              << "      --no-progress           Disable terminal percentage progress bar\n"
               << "      --json                  Output results as JSON\n"
               << "  -v, --verbose               Show snippets, Reddit sources, and deobfuscation method\n"
               << "  -h, --help                  Show this help message\n";
@@ -104,6 +107,7 @@ int main(int argc, char** argv) {
     std::string input_file;
     bool json_output = false;
     bool verbose = false;
+    bool show_progress = true;
     std::vector<std::string> positional;
 
     for (int i = 1; i < argc; ++i) {
@@ -147,6 +151,8 @@ int main(int argc, char** argv) {
                 options.reddit_bearer_token = need_val(arg);
             } else if (arg == "--input-file") {
                 input_file = need_val(arg);
+            } else if (arg == "--no-progress") {
+                show_progress = false;
             } else if (arg == "--json") {
                 json_output = true;
             } else if (arg == "-v" || arg == "--verbose") {
@@ -176,6 +182,31 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    std::size_t last_progress_len = 0;
+    bool progress_active = show_progress && !json_output;
+    if (progress_active) {
+        options.on_progress = [&](int percent, std::string_view stage) {
+            int pct = std::clamp(percent, 0, 100);
+            constexpr int kBarWidth = 20;
+            int filled = (pct * kBarWidth) / 100;
+            std::ostringstream line;
+            line << '[';
+            for (int b = 0; b < kBarWidth; ++b) {
+                line << (b < filled ? '#' : '-');
+            }
+            line << "] " << std::setw(3) << pct << "%  " << stage;
+            std::string s = line.str();
+            if (s.size() < last_progress_len) {
+                s.append(last_progress_len - s.size(), ' ');
+            }
+            last_progress_len = s.size();
+            std::cerr << '\r' << s << std::flush;
+            if (pct >= 100) {
+                std::cerr << '\n' << std::flush;
+            }
+        };
+    }
+
     link_scraper::WinHttpClient http;
     link_scraper::RedditScraper scraper(http);
     link_scraper::ScrapeReport report;
@@ -189,6 +220,9 @@ int main(int argc, char** argv) {
             report = scraper.search(options);
         }
     } catch (const std::exception& ex) {
+        if (progress_active && last_progress_len > 0) {
+            std::cerr << '\n';
+        }
         std::cerr << "Error: " << ex.what() << "\n";
         return 1;
     }
