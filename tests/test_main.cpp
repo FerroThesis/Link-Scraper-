@@ -653,6 +653,33 @@ void test_oauth_and_arctic_shift_formats() {
         check(page_report.results.size() == 1 && page_report.results[0].telegram_url == "https://t.me/+Page2Group99",
               "Multi-page pagination extracted group link from page 2");
     }
+
+    // Global all-Reddit comment stream scan (no -r subreddit restriction)
+    {
+        MockHttpClient global_mock;
+        global_mock.routes["https://arctic-shift.photon-reddit.com/api/comments/search?limit=100"] = HttpResponse{
+            200,
+            R"({"data":[{"id":"g1","subreddit":"RandomSub","link_title":"Crypto chat","body":"Join t(dot)me/+GlobalCryptoGroup1","author":"u9","score":8}]})",
+            ""
+        };
+        global_mock.routes["https://t.me/+GlobalCryptoGroup1"] = HttpResponse{
+            200,
+            R"(<div class="tgme_page_title">Global Crypto</div><div class="tgme_page_extra">700 members, 20 online</div><a class="tgme_action_button_new">Join Group</a>)",
+            ""
+        };
+
+        RedditScraper global_scraper(global_mock);
+        ScrapeOptions global_opts;
+        global_opts.query = "crypto";
+        global_opts.source = "arctic-shift";
+        global_opts.max_pages = 1;
+        global_opts.request_delay_ms = 0;
+
+        ScrapeReport global_report = global_scraper.search(global_opts);
+        check(global_report.results.size() == 1 &&
+                  global_report.results[0].telegram_url == "https://t.me/+GlobalCryptoGroup1",
+              "Global all-Reddit comment stream found group across arbitrary subreddit");
+    }
 }
 
 }  // namespace

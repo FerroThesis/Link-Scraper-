@@ -26,7 +26,8 @@ void print_usage(const char* prog) {
               << "Provide a keyword, one or more -r <subreddit> flags, or --input-file.\n\n"
               << "Options:\n"
               << "  -q, --query <keyword>       Keyword or group name to search for\n"
-              << "  -r, --subreddit <name>      Restrict search to a subreddit (repeatable)\n"
+              << "  -r, --subreddit <name>      Restrict search to a subreddit (repeatable; omit to scan all of Reddit)\n"
+              << "      --global, --all         Scan all of Reddit without a keyword filter\n"
               << "  -o, --output <path>         Output file path (default: output.txt; supports .txt, .csv, .json)\n"
               << "  -s, --sort <mode>           Sort: relevance, top, new, comments (default: relevance)\n"
               << "  -t, --time <window>         Time filter: hour, day, week, month, year, all (default: all)\n"
@@ -178,6 +179,7 @@ int main(int argc, char** argv) {
     bool json_output = false;
     bool verbose = false;
     bool show_progress = true;
+    bool global_scan = false;
     std::vector<std::string> positional;
 
     for (int i = 1; i < argc; ++i) {
@@ -229,6 +231,8 @@ int main(int argc, char** argv) {
                 input_file = need_val(arg);
             } else if (arg == "--no-progress") {
                 show_progress = false;
+            } else if (arg == "--global" || arg == "--all") {
+                global_scan = true;
             } else if (arg == "--json") {
                 json_output = true;
             } else if (arg == "-v" || arg == "--verbose") {
@@ -253,7 +257,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (options.query.empty() && options.subreddits.empty() && input_file.empty()) {
+    if (options.query.empty() && options.subreddits.empty() && input_file.empty() && !global_scan) {
         print_usage(argv[0]);
         return 1;
     }

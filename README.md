@@ -34,8 +34,11 @@ By default (`--source auto`), `link_scraper` searches **PullPush** (Pushshift-co
 All matched group links are automatically saved to `output.txt` (or a custom path via `-o`, supporting `.txt`, `.csv`, or `.json`) with `link`, `members`, and `members online`.
 
 ```powershell
-# Search indexed Reddit archives (Arctic Shift + PullPush) and write to output.txt
+# Search across ALL of Reddit (PullPush global + Arctic Shift global comment stream + Telegram directories)
 .\build\link_scraper.exe "python" -v
+
+# Scan ALL of Reddit for any Telegram group links without a keyword filter
+.\build\link_scraper.exe --global --max-pages 50 -v
 
 # Save results to a custom CSV or JSON file
 .\build\link_scraper.exe -q "python" -r TelegramGroups --source arctic-shift -o groups.csv
