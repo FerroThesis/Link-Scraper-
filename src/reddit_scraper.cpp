@@ -1,0 +1,636 @@
+#include "link_scraper/reddit_scraper.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <set>
+#include <thread>
+#include <unordered_map>
+
+namespace link_scraper {
+
+namespace {
+
+std::string to_lower_ascii(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
+std::vector<std::string> tokenize_query(std::string_view query) {
+    std::vector<std::string> tokens;
+    std::string cur;
+    for (unsigned char c : query) {
+        if (std::isalnum(c) || c == '+' || c == '_') {
+            cur.push_back(static_cast<char>(std::tolower(c)));
+        } else if (!cur.empty()) {
+            if (cur.size() >= 2) {
+                tokens.push_back(cur);
+            }
+            cur.clear();
+        }
+    }
+    if (!cur.empty() && cur.size() >= 2) {
+        tokens.push_back(cur);
+    }
+    if (tokens.empty() && !query.empty()) {
+        tokens.push_back(to_lower_ascii(query));
+    }
+    return tokens;
+}
+
+int count_token_hits(std::string_view text, const std::vector<std::string>& tokens) {
+    if (text.empty() || tokens.empty()) return 0;
+    std::string low = to_lower_ascii(text);
+    int hits = 0;
+    for (const auto& tok : tokens) {
+        if (low.find(tok) != std::string::npos) {
+            ++hits;
+        }
+    }
+    return hits;
+}
+
+std::string make_snippet(std::string_view text, std::size_t max_len = 180) {
+    std::string clean;
+    clean.reserve(std::min(text.size(), max_len + 4));
+    bool prev_ws = true;
+    for (unsigned char c : text) {
+        if (std::isspace(c)) {
+            if (!prev_ws) {
+                clean.push_back(' ');
+                prev_ws = true;
+            }
+        } else {
+            clean.push_back(static_cast<char>(c));
+            prev_ws = false;
+        }
+        if (clean.size() >= max_len) {
+            clean.append("...");
+            break;
+        }
+    }
+    while (!clean.empty() && clean.back() == ' ') clean.pop_back();
+    return clean;
+}
+
+std::string full_reddit_url(std::string_view permalink) {
+    if (permalink.empty()) return {};
+    if (permalink.rfind("http://", 0) == 0 || permalink.rfind("https://", 0) == 0) {
+        return std::string(permalink);
+    }
+    std::string out = "https://www.reddit.com";
+    if (permalink.front() != '/') out.push_back('/');
+    out.append(permalink);
+    return out;
+}
+
+}  // namespace
+
+RedditScraper::RedditScraper(IHttpClient& http) : http_(http) {}
+
+void RedditScraper::collect_from_comment(
+    const JsonValue& comment_node,
+    const std::string& post_title,
+    const std::string& subreddit,
+    const std::string& post_permalink,
+    std::vector<GroupLinkResult>& candidates,
+    int& comments_scanned) {
+    if (!comment_node.is_object()) return;
+
+    const std::string& kind = comment_node.get("kind").as_string();
+    if (kind != "t1") return;
+
+    const JsonValue& data = comment_node.get("data");
+    if (!data.is_object()) return;
+
+    ++comments_scanned;
+    const std::string& body = data.get("body").as_string();
+    const std::string& author = data.get("author").as_string();
+    const std::string& comment_permalink = data.get("permalink").as_string();
+    const std::string& comment_sub = data.get("subreddit").as_string();
+    const std::string& link_title = data.get("link_title").as_string();
+    std::int64_t score = data.get("score").as_int(0);
+
+    std::string effective_sub = comment_sub.empty() ? subreddit : comment_sub;
+    std::string effective_title = post_title.empty() ? link_title : post_title;
+    std::string effective_permalink = comment_permalink.empty() ? post_permalink : comment_permalink;
+
+    if (!body.empty() && body != "[deleted]" && body != "[removed]") {
+        auto links = deobfuscator_.extract(body);
+        for (const auto& link : links) {
+            GroupLinkResult r;
+            r.telegram_url = link.canonical_url;
+            r.raw_match = link.raw_match;
+            r.deobfuscation_method = link.method;
+            r.extracted_link = link;
+            r.reddit_source_type = "comment";
+            r.reddit_subreddit = effective_sub;
+            r.reddit_post_title = effective_title;
+            r.reddit_permalink = full_reddit_url(effective_permalink);
+            r.reddit_author = author;
+            r.matched_snippet = make_snippet(body);
+            r.reddit_score = score;
+            candidates.push_back(std::move(r));
+        }
+    }
+
+    const JsonValue& replies = data.get("replies");
+    if (replies.is_object()) {
+        std::vector<std::string> unused_permalinks;
+        int unused_posts = 0;
+        collect_from_listing(
+            replies,
+            effective_title,
+            effective_sub,
+            effective_permalink,
+            candidates,
+            unused_posts,
+            comments_scanned,
+            unused_permalinks);
+    }
+}
+
+void RedditScraper::collect_from_listing(
+    const JsonValue& listing,
+    const std::string& fallback_post_title,
+    const std::string& fallback_subreddit,
+    const std::string& fallback_permalink,
+    std::vector<GroupLinkResult>& candidates,
+    int& posts_scanned,
+    int& comments_scanned,
+    std::vector<std::string>& post_permalinks) {
+    if (!listing.is_object()) return;
+
+    const JsonValue& data = listing.get("data");
+    if (data.is_array()) {
+        collect_from_flat_data_array(data.as_array(), candidates, posts_scanned, comments_scanned);
+        return;
+    }
+
+    const JsonValue& children = data.get("children");
+    if (!children.is_array()) return;
+
+    for (const auto& child : children.as_array()) {
+        if (!child.is_object()) continue;
+        const std::string& kind = child.get("kind").as_string();
+        if (kind == "t1") {
+            collect_from_comment(
+                child,
+                fallback_post_title,
+                fallback_subreddit,
+                fallback_permalink,
+                candidates,
+                comments_scanned);
+        } else if (kind == "t3") {
+            ++posts_scanned;
+            const JsonValue& pdata = child.get("data");
+            const std::string& title = pdata.get("title").as_string();
+            const std::string& selftext = pdata.get("selftext").as_string();
+            const std::string& post_url = pdata.get("url").as_string();
+            const std::string& sub = pdata.get("subreddit").as_string();
+            const std::string& permalink = pdata.get("permalink").as_string();
+            const std::string& author = pdata.get("author").as_string();
+            std::int64_t score = pdata.get("score").as_int(0);
+
+            if (!permalink.empty()) {
+                post_permalinks.push_back(permalink);
+            }
+
+            auto add_from_text = [&](std::string_view text, std::string_view src_type) {
+                if (text.empty()) return;
+                auto links = deobfuscator_.extract(text);
+                for (const auto& link : links) {
+                    GroupLinkResult r;
+                    r.telegram_url = link.canonical_url;
+                    r.raw_match = link.raw_match;
+                    r.deobfuscation_method = link.method;
+                    r.extracted_link = link;
+                    r.reddit_source_type = std::string(src_type);
+                    r.reddit_subreddit = sub;
+                    r.reddit_post_title = title;
+                    r.reddit_permalink = full_reddit_url(permalink);
+                    r.reddit_author = author;
+                    r.matched_snippet = make_snippet(text);
+                    r.reddit_score = score;
+                    candidates.push_back(std::move(r));
+                }
+            };
+
+            add_from_text(title, "post");
+            add_from_text(selftext, "post");
+            add_from_text(post_url, "post_url");
+        }
+    }
+}
+
+void RedditScraper::collect_from_flat_data_array(
+    const JsonArray& items,
+    std::vector<GroupLinkResult>& candidates,
+    int& posts_scanned,
+    int& comments_scanned) {
+    for (const auto& item : items) {
+        if (!item.is_object()) continue;
+        const std::string& sub = item.get("subreddit").as_string();
+        const std::string& permalink = item.get("permalink").as_string();
+        const std::string& author = item.get("author").as_string();
+        std::int64_t score = item.get("score").as_int(0);
+
+        if (item.contains("body")) {
+            ++comments_scanned;
+            const std::string& body = item.get("body").as_string();
+            const std::string& title = item.get("link_title").as_string();
+            if (!body.empty() && body != "[deleted]" && body != "[removed]") {
+                for (const auto& link : deobfuscator_.extract(body)) {
+                    GroupLinkResult r;
+                    r.telegram_url = link.canonical_url;
+                    r.raw_match = link.raw_match;
+                    r.deobfuscation_method = link.method;
+                    r.extracted_link = link;
+                    r.reddit_source_type = "comment";
+                    r.reddit_subreddit = sub;
+                    r.reddit_post_title = title;
+                    r.reddit_permalink = full_reddit_url(permalink);
+                    r.reddit_author = author;
+                    r.matched_snippet = make_snippet(body);
+                    r.reddit_score = score;
+                    candidates.push_back(std::move(r));
+                }
+            }
+        } else {
+            ++posts_scanned;
+            const std::string& title = item.get("title").as_string();
+            const std::string& selftext = item.get("selftext").as_string();
+            const std::string& post_url = item.get("url").as_string();
+            auto add_text = [&](std::string_view text, std::string_view src_type) {
+                if (text.empty()) return;
+                for (const auto& link : deobfuscator_.extract(text)) {
+                    GroupLinkResult r;
+                    r.telegram_url = link.canonical_url;
+                    r.raw_match = link.raw_match;
+                    r.deobfuscation_method = link.method;
+                    r.extracted_link = link;
+                    r.reddit_source_type = std::string(src_type);
+                    r.reddit_subreddit = sub;
+                    r.reddit_post_title = title;
+                    r.reddit_permalink = full_reddit_url(permalink);
+                    r.reddit_author = author;
+                    r.matched_snippet = make_snippet(text);
+                    r.reddit_score = score;
+                    candidates.push_back(std::move(r));
+                }
+            };
+            add_text(title, "post");
+            add_text(selftext, "post");
+            add_text(post_url, "post_url");
+        }
+    }
+}
+
+std::string RedditScraper::acquire_oauth_token(
+    const ScrapeOptions& options,
+    std::vector<std::string>& warnings) {
+    if (!options.reddit_bearer_token.empty()) {
+        return options.reddit_bearer_token;
+    }
+    if (options.reddit_client_id.empty() || options.reddit_client_secret.empty()) {
+        return {};
+    }
+
+    std::string creds = options.reddit_client_id + ":" + options.reddit_client_secret;
+    std::map<std::string, std::string> headers;
+    headers["Authorization"] = "Basic " + base64_encode(creds);
+
+    HttpResponse resp = http_.post_form(
+        "https://www.reddit.com/api/v1/access_token",
+        "grant_type=client_credentials",
+        headers);
+    if (!resp.ok()) {
+        warnings.push_back("Reddit OAuth token request failed (" + std::to_string(resp.status_code) +
+                           "): " + (resp.error.empty() ? resp.body : resp.error));
+        return {};
+    }
+    try {
+        JsonValue tok = JsonValue::parse(resp.body);
+        const std::string& access = tok.get("access_token").as_string();
+        if (access.empty()) {
+            warnings.push_back("Reddit OAuth response did not contain access_token");
+        }
+        return access;
+    } catch (const JsonParseError& ex) {
+        warnings.push_back(std::string("Failed to parse Reddit OAuth response: ") + ex.what());
+        return {};
+    }
+}
+
+ScrapeReport RedditScraper::scan_json(const JsonValue& root, const ScrapeOptions& options) {
+    ScrapeReport report;
+    report.query = options.query;
+
+    std::vector<GroupLinkResult> raw_candidates;
+    std::vector<std::string> unused_permalinks;
+
+    if (root.is_object()) {
+        collect_from_listing(
+            root, "", "", "", raw_candidates,
+            report.posts_scanned, report.comments_scanned, unused_permalinks);
+    } else if (root.is_array()) {
+        for (const auto& elem : root.as_array()) {
+            collect_from_listing(
+                elem, "", "", "", raw_candidates,
+                report.posts_scanned, report.comments_scanned, unused_permalinks);
+        }
+    }
+
+    report.raw_candidates_found = static_cast<int>(raw_candidates.size());
+
+    std::vector<std::string> query_tokens = tokenize_query(options.query);
+    std::unordered_map<std::string, VerificationResult> verify_cache;
+    std::unordered_map<std::string, GroupLinkResult> best_by_url;
+
+    for (auto& cand : raw_candidates) {
+        const ExtractedLink link = cand.extracted_link;
+
+        if (!TelegramClassifier::passes_static_group_filter(link, options.verify_groups)) {
+            ++report.filtered_non_group;
+            continue;
+        }
+
+        if (options.verify_groups) {
+            auto it = verify_cache.find(link.dedup_key);
+            if (it == verify_cache.end()) {
+                it = verify_cache.emplace(link.dedup_key, TelegramClassifier::verify_live(http_, link)).first;
+            }
+            const VerificationResult& vr = it->second;
+            cand.entity_type = vr.type;
+            cand.group_title = vr.title;
+            cand.group_extra = vr.extra;
+            cand.group_description = vr.description;
+
+            bool accept = (vr.type == TelegramEntityType::Group) ||
+                          (options.include_unverified && vr.type == TelegramEntityType::Unknown);
+            if (!accept) {
+                ++report.filtered_non_group;
+                continue;
+            }
+        } else {
+            cand.entity_type = TelegramEntityType::Unknown;
+        }
+
+        int group_hits = count_token_hits(cand.group_title, query_tokens) * 5 +
+                         count_token_hits(cand.group_description, query_tokens) * 3 +
+                         count_token_hits(link.identifier, query_tokens) * 3;
+        int reddit_hits = count_token_hits(cand.matched_snippet, query_tokens) * 3 +
+                          count_token_hits(cand.reddit_post_title, query_tokens) * 2 +
+                          count_token_hits(cand.reddit_subreddit, query_tokens);
+
+        if (!query_tokens.empty() && group_hits == 0 && reddit_hits == 0) {
+            continue;
+        }
+
+        double score = static_cast<double>(group_hits + reddit_hits);
+        if (cand.entity_type == TelegramEntityType::Group) score += 4.0;
+        if (cand.reddit_score > 0) {
+            score += std::min(3.0, static_cast<double>(cand.reddit_score) * 0.05);
+        }
+        cand.relevance_score = score;
+
+        auto best_it = best_by_url.find(link.dedup_key);
+        if (best_it == best_by_url.end() || cand.relevance_score > best_it->second.relevance_score) {
+            best_by_url[link.dedup_key] = std::move(cand);
+        }
+    }
+
+    report.results.reserve(best_by_url.size());
+    for (auto& [k, val] : best_by_url) {
+        report.results.push_back(std::move(val));
+    }
+
+    std::sort(report.results.begin(), report.results.end(),
+              [](const GroupLinkResult& a, const GroupLinkResult& b) {
+                  if (a.relevance_score != b.relevance_score) {
+                      return a.relevance_score > b.relevance_score;
+                  }
+                  return a.reddit_score > b.reddit_score;
+              });
+
+    if (options.max_results > 0 &&
+        static_cast<int>(report.results.size()) > options.max_results) {
+        report.results.resize(static_cast<std::size_t>(options.max_results));
+    }
+
+    return report;
+}
+
+ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
+    ScrapeReport report;
+    report.query = options.query;
+
+    std::string bearer = acquire_oauth_token(options, report.warnings);
+    std::string reddit_host = bearer.empty() ? "https://www.reddit.com" : "https://oauth.reddit.com";
+    std::map<std::string, std::string> reddit_headers;
+    if (!bearer.empty()) {
+        reddit_headers["Authorization"] = "Bearer " + bearer;
+    }
+
+    auto sleep_politely = [&]() {
+        if (options.request_delay_ms > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(options.request_delay_ms));
+        }
+    };
+
+    JsonArray combined_children;
+    JsonArray flat_archive_items;
+    bool reddit_auth_blocked = false;
+
+    if (options.source != "arctic-shift") {
+        std::vector<std::string> search_queries;
+        search_queries.push_back(options.query + " telegram");
+        search_queries.push_back(options.query + " t.me");
+        search_queries.push_back(options.query);
+
+        std::vector<std::string> endpoints;
+        if (options.subreddits.empty()) {
+            for (const auto& q : search_queries) {
+                endpoints.push_back(
+                    reddit_host + "/search.json?q=" + url_encode(q) +
+                    "&sort=" + url_encode(options.sort) +
+                    "&t=" + url_encode(options.time_filter) +
+                    "&limit=25&raw_json=1");
+            }
+            endpoints.push_back(
+                reddit_host + "/search.json?q=" + url_encode(options.query + " telegram") +
+                "&type=comment&sort=" + url_encode(options.sort) +
+                "&t=" + url_encode(options.time_filter) +
+                "&limit=25&raw_json=1");
+            endpoints.push_back(
+                reddit_host + "/search.json?q=" + url_encode(options.query) +
+                "&type=comment&sort=" + url_encode(options.sort) +
+                "&t=" + url_encode(options.time_filter) +
+                "&limit=25&raw_json=1");
+        } else {
+            for (const auto& sub : options.subreddits) {
+                for (const auto& q : search_queries) {
+                    endpoints.push_back(
+                        reddit_host + "/r/" + url_encode(sub) + "/search.json?q=" +
+                        url_encode(q) + "&restrict_sr=1&sort=" + url_encode(options.sort) +
+                        "&t=" + url_encode(options.time_filter) + "&limit=25&raw_json=1");
+                }
+            }
+        }
+
+        std::set<std::string> seen_permalinks;
+        std::vector<std::string> post_permalinks;
+
+        for (const auto& url : endpoints) {
+            HttpResponse resp = http_.get(url, reddit_headers);
+            if (!resp.ok()) {
+                if (resp.status_code == 403 || resp.status_code == 401) {
+                    reddit_auth_blocked = true;
+                }
+                report.warnings.push_back("Reddit search failed (" + std::to_string(resp.status_code) +
+                                          "): " + (resp.error.empty() ? url : resp.error));
+                sleep_politely();
+                if (reddit_auth_blocked && bearer.empty()) {
+                    break;
+                }
+                continue;
+            }
+            try {
+                JsonValue parsed = JsonValue::parse(resp.body);
+                const JsonValue& children = parsed.get("data").get("children");
+                if (children.is_array()) {
+                    for (const auto& child : children.as_array()) {
+                        combined_children.push_back(child);
+                        if (child.get("kind").as_string() == "t3") {
+                            const std::string& p = child.get("data").get("permalink").as_string();
+                            if (!p.empty() && seen_permalinks.insert(p).second) {
+                                post_permalinks.push_back(p);
+                            }
+                        }
+                    }
+                }
+            } catch (const JsonParseError& ex) {
+                report.warnings.push_back(std::string("JSON parse error on search response: ") + ex.what());
+            }
+            sleep_politely();
+        }
+
+        int crawled = 0;
+        for (const auto& permalink : post_permalinks) {
+            if (options.max_posts > 0 && crawled >= options.max_posts) break;
+            ++crawled;
+
+            std::string comment_url = reddit_host + permalink + ".json?limit=500&raw_json=1";
+            if (reddit_host == "https://www.reddit.com" &&
+                permalink.rfind("http", 0) == 0) {
+                comment_url = permalink + ".json?limit=500&raw_json=1";
+            }
+            HttpResponse resp = http_.get(comment_url, reddit_headers);
+            if (!resp.ok()) {
+                report.warnings.push_back("Failed to fetch comments for " + permalink +
+                                          " (" + std::to_string(resp.status_code) + ")");
+                sleep_politely();
+                continue;
+            }
+            try {
+                JsonValue thread_json = JsonValue::parse(resp.body);
+                if (thread_json.is_array()) {
+                    for (const auto& listing : thread_json.as_array()) {
+                        const JsonValue& children = listing.get("data").get("children");
+                        if (children.is_array()) {
+                            for (const auto& child : children.as_array()) {
+                                combined_children.push_back(child);
+                            }
+                        }
+                    }
+                }
+            } catch (const JsonParseError& ex) {
+                report.warnings.push_back(std::string("JSON parse error on thread ") + permalink + ": " + ex.what());
+            }
+            sleep_politely();
+        }
+    }
+
+    if (reddit_auth_blocked && bearer.empty()) {
+        report.warnings.push_back(
+            "Reddit blocked unauthenticated JSON access (HTTP 403). Supply REDDIT_CLIENT_ID and "
+            "REDDIT_CLIENT_SECRET (or --client-id / --client-secret) for oauth.reddit.com.");
+    }
+
+    // Query Arctic Shift indexed Reddit archives if requested or as fallback when Reddit blocks unauthenticated requests
+    if (options.source == "arctic-shift" || (options.source == "auto" && reddit_auth_blocked)) {
+        std::vector<std::string> archive_subs = options.subreddits;
+        if (archive_subs.empty()) {
+            archive_subs = {"TelegramGroups", "Telegram", "TelegramChannels"};
+        }
+        for (const auto& sub : archive_subs) {
+            std::string c_url =
+                "https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=" +
+                url_encode(sub) + "&body=" + url_encode(options.query) + "&limit=25";
+            HttpResponse c_resp = http_.get(c_url);
+            if (c_resp.ok()) {
+                try {
+                    JsonValue parsed = JsonValue::parse(c_resp.body);
+                    const JsonValue& data = parsed.get("data");
+                    if (data.is_array()) {
+                        for (const auto& item : data.as_array()) {
+                            flat_archive_items.push_back(item);
+                        }
+                    }
+                } catch (const JsonParseError& ex) {
+                    report.warnings.push_back(std::string("Arctic Shift JSON parse error: ") + ex.what());
+                }
+            } else {
+                report.warnings.push_back("Arctic Shift comments query failed (" +
+                                          std::to_string(c_resp.status_code) + ") for r/" + sub);
+            }
+            sleep_politely();
+
+            std::string p_url =
+                "https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=" +
+                url_encode(sub) + "&title=" + url_encode(options.query) + "&limit=25";
+            HttpResponse p_resp = http_.get(p_url);
+            if (p_resp.ok()) {
+                try {
+                    JsonValue parsed = JsonValue::parse(p_resp.body);
+                    const JsonValue& data = parsed.get("data");
+                    if (data.is_array()) {
+                        for (const auto& item : data.as_array()) {
+                            flat_archive_items.push_back(item);
+                        }
+                    }
+                } catch (const JsonParseError& ex) {
+                    report.warnings.push_back(std::string("Arctic Shift posts JSON parse error: ") + ex.what());
+                }
+            }
+            sleep_politely();
+        }
+    }
+
+    JsonArray root_list;
+    {
+        JsonObject data_obj;
+        data_obj.emplace("children", JsonValue(std::move(combined_children)));
+        JsonObject listing_obj;
+        listing_obj.emplace("kind", JsonValue("Listing"));
+        listing_obj.emplace("data", JsonValue(std::move(data_obj)));
+        root_list.emplace_back(std::move(listing_obj));
+    }
+    if (!flat_archive_items.empty()) {
+        JsonObject archive_obj;
+        archive_obj.emplace("data", JsonValue(std::move(flat_archive_items)));
+        root_list.emplace_back(std::move(archive_obj));
+    }
+
+    ScrapeReport final_report = scan_json(JsonValue(std::move(root_list)), options);
+    final_report.warnings.insert(
+        final_report.warnings.end(),
+        report.warnings.begin(),
+        report.warnings.end());
+    return final_report;
+}
+
+}  // namespace link_scraper

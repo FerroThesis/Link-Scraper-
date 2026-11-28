@@ -1,0 +1,103 @@
+#pragma once
+
+#include "link_scraper/deobfuscator.hpp"
+#include "link_scraper/http_client.hpp"
+#include "link_scraper/json.hpp"
+#include "link_scraper/telegram_classifier.hpp"
+
+#include <string>
+#include <vector>
+
+namespace link_scraper {
+
+struct ScrapeOptions {
+    std::string query;
+    std::vector<std::string> subreddits;  // Empty = search all of Reddit
+    std::string sort = "relevance";       // relevance, top, new, comments
+    std::string time_filter = "all";      // hour, day, week, month, year, all
+    int max_posts = 20;                   // Max Reddit posts to crawl comment trees for
+    int max_results = 25;                 // Max final group links to return
+    bool verify_groups = true;            // Verify via t.me preview page that target is a Group
+    bool include_unverified = false;      // When verify_groups=true, keep Unknown targets if true
+    int request_delay_ms = 250;           // Polite delay between Reddit HTTP requests
+    std::string source = "auto";          // "auto", "reddit", or "arctic-shift"
+    std::string reddit_client_id;         // Optional Reddit OAuth2 app client ID
+    std::string reddit_client_secret;     // Optional Reddit OAuth2 app client secret
+    std::string reddit_bearer_token;      // Optional pre-acquired Reddit OAuth2 bearer token
+};
+
+struct GroupLinkResult {
+    std::string telegram_url;
+    std::string raw_match;
+    std::string deobfuscation_method;
+    ExtractedLink extracted_link;
+    TelegramEntityType entity_type = TelegramEntityType::Unknown;
+    std::string group_title;
+    std::string group_extra;
+    std::string group_description;
+    std::string reddit_source_type;       // "post", "post_url", or "comment"
+    std::string reddit_subreddit;
+    std::string reddit_post_title;
+    std::string reddit_permalink;
+    std::string reddit_author;
+    std::string matched_snippet;
+    std::int64_t reddit_score = 0;
+    double relevance_score = 0.0;
+};
+
+struct ScrapeReport {
+    std::string query;
+    int posts_scanned = 0;
+    int comments_scanned = 0;
+    int raw_candidates_found = 0;
+    int filtered_non_group = 0;
+    std::vector<GroupLinkResult> results;
+    std::vector<std::string> warnings;
+};
+
+class RedditScraper {
+public:
+    explicit RedditScraper(IHttpClient& http);
+
+    // Runs a live Reddit search across posts and their comment trees, deobfuscating links
+    // and filtering strictly to Telegram group links.
+    ScrapeReport search(const ScrapeOptions& options);
+
+    // Scans an already-fetched Reddit JSON payload (Listing or [PostListing, CommentListing] array)
+    // using the same deobfuscation, keyword scoring, and group filtering pipeline.
+    ScrapeReport scan_json(const JsonValue& root, const ScrapeOptions& options);
+
+private:
+    IHttpClient& http_;
+    LinkDeobfuscator deobfuscator_;
+
+    void collect_from_listing(
+        const JsonValue& listing,
+        const std::string& fallback_post_title,
+        const std::string& fallback_subreddit,
+        const std::string& fallback_permalink,
+        std::vector<GroupLinkResult>& candidates,
+        int& posts_scanned,
+        int& comments_scanned,
+        std::vector<std::string>& post_permalinks);
+
+    void collect_from_comment(
+        const JsonValue& comment_node,
+        const std::string& post_title,
+        const std::string& subreddit,
+        const std::string& post_permalink,
+        std::vector<GroupLinkResult>& candidates,
+        int& comments_scanned);
+
+    void collect_from_flat_data_array(
+        const JsonArray& items,
+        std::vector<GroupLinkResult>& candidates,
+        int& posts_scanned,
+        int& comments_scanned);
+
+    std::string acquire_oauth_token(
+        const ScrapeOptions& options,
+        std::vector<std::string>& warnings);
+};
+
+}  // namespace link_scraper

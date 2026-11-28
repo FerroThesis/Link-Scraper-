@@ -1,0 +1,10 @@
+build/
+out/
+.vs/
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.lib
+*.exp
+CMakeUserPresets.json

@@ -1,0 +1,436 @@
+#include "link_scraper/deobfuscator.hpp"
+#include "link_scraper/http_client.hpp"
+#include "link_scraper/json.hpp"
+#include "link_scraper/reddit_scraper.hpp"
+#include "link_scraper/telegram_classifier.hpp"
+
+#include <cassert>
+#include <iostream>
+#include <map>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace link_scraper;
+
+int g_failures = 0;
+
+void check(bool cond, const std::string& msg) {
+    if (!cond) {
+        std::cerr << "[FAIL] " << msg << "\n";
+        ++g_failures;
+    }
+}
+
+bool contains_url(const std::vector<ExtractedLink>& links, const std::string& url) {
+    for (const auto& l : links) {
+        if (l.canonical_url == url) return true;
+    }
+    return false;
+}
+
+class MockHttpClient final : public IHttpClient {
+public:
+    std::map<std::string, HttpResponse> routes;
+    std::map<std::string, HttpResponse> post_routes;
+
+    HttpResponse get(
+        std::string_view url,
+        const std::map<std::string, std::string>& = {}) override {
+        auto it = routes.find(std::string(url));
+        if (it != routes.end()) {
+            return it->second;
+        }
+        return HttpResponse{404, "", ""};
+    }
+
+    HttpResponse post_form(
+        std::string_view url,
+        std::string_view,
+        const std::map<std::string, std::string>& = {}) override {
+        auto it = post_routes.find(std::string(url));
+        if (it != post_routes.end()) {
+            return it->second;
+        }
+        return HttpResponse{404, "", ""};
+    }
+};
+
+void test_json_parser() {
+    const std::string payload = R"({
+        "kind": "Listing",
+        "data": {
+            "count": 2,
+            "flag": true,
+            "none": null,
+            "unicode": "\u0048\u0069 \uD83D\uDE00",
+            "children": [10, -3.5, "text"]
+        }
+    })";
+    JsonValue v = JsonValue::parse(payload);
+    check(v.is_object(), "JSON root should be object");
+    check(v.get("kind").as_string() == "Listing", "JSON kind field");
+    check(v["data"]["count"].as_int() == 2, "JSON int field");
+    check(v["data"]["flag"].as_bool() == true, "JSON bool field");
+    check(v["data"]["none"].is_null(), "JSON null field");
+    check(v["data"]["children"].as_array().size() == 3, "JSON array size");
+    std::string dumped = v.dump();
+    JsonValue reparsed = JsonValue::parse(dumped);
+    check(reparsed["data"]["count"].as_int() == 2, "JSON round-trip dump/parse");
+}
+
+void test_deobfuscator_variants() {
+    LinkDeobfuscator deob;
+
+    // 1. Direct links
+    {
+        auto res = deob.extract("Join us at https://t.me/+AbCdEfGh123456 or https://t.me/joinchat/ZzYyXx998877");
+        check(contains_url(res, "https://t.me/+AbCdEfGh123456"), "Direct invite link");
+        check(contains_url(res, "https://t.me/joinchat/ZzYyXx998877"), "Direct legacy joinchat link");
+    }
+
+    // 2. Bracketed / word dot & slash & hxxps obfuscation
+    {
+        auto res = deob.extract("Link: hxxps://t[.]me/+InviteHash98765 and t(dot)me(slash)cpp_group_chat");
+        check(contains_url(res, "https://t.me/+InviteHash98765"), "hxxps + t[.]me obfuscation");
+        check(contains_url(res, "https://t.me/cpp_group_chat"), "t(dot)me(slash) obfuscation");
+    }
+
+    // 3. Spaced domain / slash / plus + Reddit markdown escaping
+    {
+        auto res = deob.extract(R"(Try t . me / + SpaceInvite1234 and t\.me/rust\_learners)");
+        check(contains_url(res, "https://t.me/+SpaceInvite1234"), "Spaced t . me / + obfuscation");
+        check(contains_url(res, "https://t.me/rust_learners"), "Markdown backslash escape");
+    }
+
+    // 4. Zero-width characters & Cyrillic homoglyphs
+    {
+        std::string zw = "https://t" "\xE2\x80\x8B" ".m" "\xE2\x80\x8C" "e/+ZeroWidth998877";
+        auto res1 = deob.extract(zw);
+        check(contains_url(res1, "https://t.me/+ZeroWidth998877"), "Zero-width char stripping");
+
+        // Cyrillic 'т' (\xD1\x82) and 'е' (\xD0\xB5) and 'м' (\xD0\xBC)
+        std::string homo = "https://" "\xD1\x82" "." "\xD0\xBC\xD0\xB5" "/+Homoglyph12345";
+        auto res2 = deob.extract(homo);
+        check(contains_url(res2, "https://t.me/+Homoglyph12345"), "Cyrillic homoglyph normalization");
+    }
+
+    // 5. Base64 (single and double)
+    {
+        // "https://t.me/+Base64Invite12" -> aHR0cHM6Ly90Lm1lLytCYXNlNjRJbnZpdGUxMg==
+        auto res = deob.extract("To avoid automod, decode this: aHR0cHM6Ly90Lm1lLytCYXNlNjRJbnZpdGUxMg==");
+        check(contains_url(res, "https://t.me/+Base64Invite12"), "Base64 obfuscated link");
+    }
+
+    // 6. Hex encoded
+    {
+        // "https://t.me/hex_group_chat" -> 68747470733a2f2f742e6d652f6865785f67726f75705f63686174
+        auto res = deob.extract("hex: 68747470733a2f2f742e6d652f6865785f67726f75705f63686174");
+        check(contains_url(res, "https://t.me/hex_group_chat"), "Hex obfuscated link");
+    }
+
+    // 7. ROT13 encoded
+    {
+        // "https://t.me/+Rot13Group99" -> "uggcf://g.zr/+Ebg13Tebhc99"
+        auto res = deob.extract("rot13: uggcf://g.zr/+Ebg13Tebhc99");
+        check(contains_url(res, "https://t.me/+Rot13Group99"), "ROT13 obfuscated link");
+    }
+
+    // 8. Reversed string
+    {
+        // "https://t.me/rev_group" reversed -> "puorg_ver/em.t//:sptth"
+        auto res = deob.extract("puorg_ver/em.t//:sptth");
+        check(contains_url(res, "https://t.me/rev_group"), "Reversed string obfuscation");
+    }
+
+    // 9. Partial joinchat / contextual +invite / tg://
+    {
+        auto res = deob.extract("Search Telegram for +CtxInviteHash12345 or joinchat/PartialJoin9988 or tg://resolve?domain=tg_scheme_group");
+        check(contains_url(res, "https://t.me/+CtxInviteHash12345"), "Contextual +invite hash");
+        check(contains_url(res, "https://t.me/joinchat/PartialJoin9988"), "Partial joinchat/<hash>");
+        check(contains_url(res, "https://t.me/tg_scheme_group"), "tg://resolve scheme");
+    }
+
+    // 10. Non-telegram domain false positive check
+    {
+        auto res = deob.extract("Check out https://not.me/someuser and https://chat.me/+1234567890");
+        check(res.empty(), "Should not match not.me or chat.me");
+    }
+}
+
+void test_group_classification() {
+    LinkDeobfuscator deob;
+
+    // Static filter checks
+    {
+        auto preview = deob.extract("https://t.me/s/my_news_channel");
+        check(!preview.empty() && !TelegramClassifier::passes_static_group_filter(preview[0], true),
+              "Reject /s/ channel preview");
+
+        auto msg = deob.extract("https://t.me/c/123456789/42");
+        check(!msg.empty() && !TelegramClassifier::passes_static_group_filter(msg[0], true),
+              "Reject /c/ private message link");
+
+        auto bot_start = deob.extract("https://t.me/helper_bot?start=ref123");
+        check(!bot_start.empty() && !TelegramClassifier::passes_static_group_filter(bot_start[0], true),
+              "Reject ?start= bot link");
+    }
+
+    // HTML preview classification
+    const std::string group_html = R"(
+        <div class="tgme_page_title"><span dir="auto">C++ Devs Hangout</span></div>
+        <div class="tgme_page_extra">1 420 members, 35 online</div>
+        <div class="tgme_page_description">Discuss modern C++20/23.</div>
+        <a class="tgme_action_button_new" href="tg://resolve?domain=cpp_hangout">View in Telegram</a>
+    )";
+    auto g_res = TelegramClassifier::classify_preview_html(group_html, TelegramLinkKind::PublicHandle, "cpp_hangout");
+    check(g_res.type == TelegramEntityType::Group, "Classify members HTML as Group");
+    check(g_res.title == "C++ Devs Hangout", "Extract group title");
+
+    const std::string channel_html = R"(
+        <div class="tgme_page_title"><span dir="auto">Daily Tech News</span></div>
+        <div class="tgme_page_extra">54 000 subscribers</div>
+        <a class="tgme_action_button_new" href="tg://resolve?domain=dailytech">View in Telegram</a>
+    )";
+    auto c_res = TelegramClassifier::classify_preview_html(channel_html, TelegramLinkKind::PublicHandle, "dailytech");
+    check(c_res.type == TelegramEntityType::Channel, "Classify subscribers HTML as Channel");
+
+    const std::string bot_html = R"(
+        <div class="tgme_page_title"><span dir="auto">Cool Helper Bot</span></div>
+        <div class="tgme_page_extra">@cool_helper_bot</div>
+        <a class="tgme_action_button_new" href="tg://resolve?domain=cool_helper_bot">Send Message</a>
+    )";
+    auto b_res = TelegramClassifier::classify_preview_html(bot_html, TelegramLinkKind::PublicHandle, "cool_helper_bot");
+    check(b_res.type == TelegramEntityType::UserOrBot, "Classify @handle + Send Message as UserOrBot");
+
+    const std::string expired_html = R"(
+        <div class="tgme_page_icon tgme_page_icon_error"></div>
+        <div class="tgme_page_description">This invite link has expired.</div>
+    )";
+    auto e_res = TelegramClassifier::classify_preview_html(expired_html, TelegramLinkKind::PrivateInvite, "DeadHash12345");
+    check(e_res.type == TelegramEntityType::InvalidOrExpired, "Classify expired invite as InvalidOrExpired");
+}
+
+void test_reddit_comment_tree_and_filtering() {
+    const std::string reddit_thread_json = R"([
+      {
+        "kind": "Listing",
+        "data": {
+          "children": [
+            {
+              "kind": "t3",
+              "data": {
+                "title": "Any active C++ study Telegram groups?",
+                "selftext": "Looking for a C++ group chat.",
+                "url": "https://www.reddit.com/r/cpp/comments/abc123/",
+                "subreddit": "cpp",
+                "permalink": "/r/cpp/comments/abc123/any_active_cpp_groups/",
+                "author": "op_user",
+                "score": 25
+              }
+            }
+          ]
+        }
+      },
+      {
+        "kind": "Listing",
+        "data": {
+          "children": [
+            {
+              "kind": "t1",
+              "data": {
+                "author": "commenter1",
+                "body": "Here is our C++ study group: t[.]me/+CppGroupInvite99",
+                "score": 12,
+                "permalink": "/r/cpp/comments/abc123/comment/c1/",
+                "replies": {
+                  "kind": "Listing",
+                  "data": {
+                    "children": [
+                      {
+                        "kind": "t1",
+                        "data": {
+                          "author": "commenter2",
+                          "body": "Also check this broadcast channel https://t.me/cpp_news_channel and bot https://t.me/cpp_helper_bot",
+                          "score": 4,
+                          "permalink": "/r/cpp/comments/abc123/comment/c2/",
+                          "replies": ""
+                        }
+                      },
+                      {
+                        "kind": "t1",
+                        "data": {
+                          "author": "commenter3",
+                          "body": "Obfuscated backup link (base64): aHR0cHM6Ly90Lm1lL2pvaW5jaGF0L0NwcEJhY2t1cEhhc2gx",
+                          "score": 9,
+                          "permalink": "/r/cpp/comments/abc123/comment/c3/",
+                          "replies": ""
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    ])";
+
+    MockHttpClient mock;
+    mock.routes["https://t.me/+CppGroupInvite99"] = HttpResponse{
+        200,
+        R"(<div class="tgme_page_title">C++ Study Group</div><div class="tgme_page_extra">310 members, 14 online</div><a class="tgme_action_button_new">Join Group</a>)",
+        ""
+    };
+    mock.routes["https://t.me/joinchat/CppBackupHash1"] = HttpResponse{
+        200,
+        R"(<div class="tgme_page_title">C++ Backup Chat</div><div class="tgme_page_extra">85 members</div><a class="tgme_action_button_new">Join Group</a>)",
+        ""
+    };
+    mock.routes["https://t.me/cpp_news_channel"] = HttpResponse{
+        200,
+        R"(<div class="tgme_page_title">C++ News</div><div class="tgme_page_extra">12,000 subscribers</div><a class="tgme_action_button_new">Join Channel</a>)",
+        ""
+    };
+    mock.routes["https://t.me/cpp_helper_bot"] = HttpResponse{
+        200,
+        R"(<div class="tgme_page_title">C++ Bot</div><div class="tgme_page_extra">@cpp_helper_bot</div><a class="tgme_action_button_new">Send Message</a>)",
+        ""
+    };
+
+    RedditScraper scraper(mock);
+    ScrapeOptions opts;
+    opts.query = "C++";
+    opts.verify_groups = true;
+
+    ScrapeReport report = scraper.scan_json(JsonValue::parse(reddit_thread_json), opts);
+
+    check(report.posts_scanned == 1, "Scanned 1 post");
+    check(report.comments_scanned == 3, "Scanned 3 nested comments");
+    check(report.results.size() == 2, "Returned strictly 2 verified group links (channel & bot filtered out)");
+
+    bool found_primary = false;
+    bool found_backup = false;
+    for (const auto& r : report.results) {
+        if (r.telegram_url == "https://t.me/+CppGroupInvite99") found_primary = true;
+        if (r.telegram_url == "https://t.me/joinchat/CppBackupHash1") found_backup = true;
+        check(r.entity_type == TelegramEntityType::Group, "Every returned result must be a Group");
+    }
+    check(found_primary, "Found deobfuscated primary group invite from comment");
+    check(found_backup, "Found base64-encoded backup group invite from nested reply");
+}
+
+void test_oauth_and_arctic_shift_formats() {
+    // Arctic Shift flat data array format
+    const std::string arctic_json = R"({
+      "data": [
+        {
+          "subreddit": "TelegramGroups",
+          "author": "arch_user",
+          "body": "Join Python group: t . me / +PythonArchive99",
+          "permalink": "/r/TelegramGroups/comments/xyz/comment/1/",
+          "score": 7
+        },
+        {
+          "subreddit": "TelegramGroups",
+          "author": "spam_user",
+          "body": "Python news channel only: https://t.me/python_broadcast",
+          "permalink": "/r/TelegramGroups/comments/xyz/comment/2/",
+          "score": 1
+        }
+      ]
+    })";
+
+    MockHttpClient mock;
+    mock.routes["https://t.me/+PythonArchive99"] = HttpResponse{
+        200,
+        R"(<div class="tgme_page_title">Python Learners</div><div class="tgme_page_extra">500 members</div><a class="tgme_action_button_new">Join Group</a>)",
+        ""
+    };
+    mock.routes["https://t.me/python_broadcast"] = HttpResponse{
+        200,
+        R"(<div class="tgme_page_title">Python Broadcast</div><div class="tgme_page_extra">9,000 subscribers</div><a class="tgme_action_button_new">Join Channel</a>)",
+        ""
+    };
+
+    RedditScraper scraper(mock);
+    ScrapeOptions opts;
+    opts.query = "Python";
+    opts.verify_groups = true;
+
+    ScrapeReport report = scraper.scan_json(JsonValue::parse(arctic_json), opts);
+    check(report.comments_scanned == 2, "Scanned 2 Arctic Shift flat comments");
+    check(report.results.size() == 1, "Filtered Arctic Shift results down to 1 group link");
+    if (!report.results.empty()) {
+        check(report.results[0].telegram_url == "https://t.me/+PythonArchive99", "Arctic Shift group link extracted");
+    }
+
+    // OAuth2 client-credentials + oauth.reddit.com flow
+    mock.post_routes["https://www.reddit.com/api/v1/access_token"] = HttpResponse{
+        200,
+        R"({"access_token": "mock_token_123", "token_type": "bearer"})",
+        ""
+    };
+    mock.routes["https://oauth.reddit.com/r/TelegramGroups/search.json?q=python+telegram&restrict_sr=1&sort=relevance&t=all&limit=25&raw_json=1"] = HttpResponse{
+        200,
+        R"({
+          "kind": "Listing",
+          "data": {
+            "children": [
+              {
+                "kind": "t3",
+                "data": {
+                  "title": "Python Telegram group",
+                  "selftext": "t(dot)me/+OAuthPythonGrp1",
+                  "url": "https://oauth.reddit.com/r/TelegramGroups/comments/111/",
+                  "subreddit": "TelegramGroups",
+                  "permalink": "/r/TelegramGroups/comments/111/",
+                  "author": "oauth_op",
+                  "score": 15
+                }
+              }
+            ]
+          }
+        })",
+        ""
+    };
+    mock.routes["https://t.me/+OAuthPythonGrp1"] = HttpResponse{
+        200,
+        R"(<div class="tgme_page_title">Python OAuth Group</div><div class="tgme_page_extra">210 members</div><a class="tgme_action_button_new">Join Group</a>)",
+        ""
+    };
+
+    ScrapeOptions oauth_opts;
+    oauth_opts.query = "python";
+    oauth_opts.subreddits = {"TelegramGroups"};
+    oauth_opts.reddit_client_id = "cid";
+    oauth_opts.reddit_client_secret = "csec";
+    oauth_opts.request_delay_ms = 0;
+
+    ScrapeReport oauth_report = scraper.search(oauth_opts);
+    check(oauth_report.results.size() == 1, "OAuth2 Reddit search returned 1 verified group link");
+    if (!oauth_report.results.empty()) {
+        check(oauth_report.results[0].telegram_url == "https://t.me/+OAuthPythonGrp1", "OAuth2 extracted group link");
+    }
+}
+
+}  // namespace
+
+int main() {
+    test_json_parser();
+    test_deobfuscator_variants();
+    test_group_classification();
+    test_reddit_comment_tree_and_filtering();
+    test_oauth_and_arctic_shift_formats();
+
+    if (g_failures == 0) {
+        std::cout << "All unit tests passed!\n";
+        return 0;
+    }
+    std::cerr << g_failures << " test(s) failed.\n";
+    return 1;
+}
