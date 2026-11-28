@@ -523,6 +523,51 @@ void test_oauth_and_arctic_shift_formats() {
             check(arch_report.results[0].members_online == -1, "GroupResult uses -1 when online count absent");
         }
     }
+
+    // Spaceless query matching & Arctic Shift 422 fast-index fallback
+    {
+        MockHttpClient fb_mock;
+        fb_mock.routes["https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=TestSub&title=annashumate&limit=10"] = HttpResponse{
+            422, R"({"data":null,"error":"Timeout"})", ""
+        };
+        fb_mock.routes["https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=TestSub&body=annashumate&limit=10"] = HttpResponse{
+            422, R"({"data":null,"error":"Timeout"})", ""
+        };
+        fb_mock.routes["https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=TestSub&limit=100"] = HttpResponse{
+            200,
+            R"({"data":[{"id":"p777","title":"Anna Shumate discussion","selftext":"","subreddit":"TestSub","permalink":"/r/TestSub/comments/p777/","author":"op","score":3}]})",
+            ""
+        };
+        fb_mock.routes["https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=TestSub&limit=100"] = HttpResponse{
+            200, R"({"data":[]})", ""
+        };
+        fb_mock.routes["https://arctic-shift.photon-reddit.com/api/comments/search?link_id=p777&limit=100"] = HttpResponse{
+            200,
+            R"({"data":[{"id":"c777","link_id":"t3_p777","body":"t[.]me/+FallbackGroup77","author":"u1","score":2}]})",
+            ""
+        };
+        fb_mock.routes["https://t.me/+FallbackGroup77"] = HttpResponse{
+            200,
+            R"(<div class="tgme_page_title">Community Group</div><div class="tgme_page_extra">90 members, 5 online</div><a class="tgme_action_button_new">Join Group</a>)",
+            ""
+        };
+
+        RedditScraper fb_scraper(fb_mock);
+        ScrapeOptions fb_opts;
+        fb_opts.query = "annashumate";
+        fb_opts.subreddits = {"TestSub"};
+        fb_opts.source = "arctic-shift";
+        fb_opts.request_delay_ms = 0;
+
+        ScrapeReport fb_report = fb_scraper.search(fb_opts);
+        check(fb_report.results.size() == 1, "422 fast-index fallback + spaceless match returned 1 group");
+        if (!fb_report.results.empty()) {
+            check(fb_report.results[0].telegram_url == "https://t.me/+FallbackGroup77",
+                  "Spaceless query matched spaced post title via fast-index fallback");
+            check(fb_report.results[0].members == 90 && fb_report.results[0].members_online == 5,
+                  "Parsed members and online counts on fallback result");
+        }
+    }
 }
 
 }  // namespace

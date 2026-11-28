@@ -42,6 +42,17 @@ std::vector<std::string> tokenize_query(std::string_view query) {
     return tokens;
 }
 
+std::string strip_non_alnum_lower(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (std::isalnum(c)) {
+            out.push_back(static_cast<char>(std::tolower(c)));
+        }
+    }
+    return out;
+}
+
 int count_token_hits(std::string_view text, const std::vector<std::string>& tokens) {
     if (text.empty() || tokens.empty()) return 0;
     std::string low = to_lower_ascii(text);
@@ -49,6 +60,13 @@ int count_token_hits(std::string_view text, const std::vector<std::string>& toke
     for (const auto& tok : tokens) {
         if (low.find(tok) != std::string::npos) {
             ++hits;
+        }
+    }
+    if (hits == 0 && tokens.size() == 1 && tokens[0].size() >= 5) {
+        std::string compact_text = strip_non_alnum_lower(text);
+        std::string compact_tok = strip_non_alnum_lower(tokens[0]);
+        if (!compact_tok.empty() && compact_text.find(compact_tok) != std::string::npos) {
+            hits = 1;
         }
     }
     return hits;
@@ -748,6 +766,7 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
     // Arctic Shift: subreddit-scoped post/comment search + comment tree lookup by link_id
     if (use_arctic_shift) {
         std::set<std::string> post_ids_to_crawl;
+        std::set<std::string> fallback_fast_scan_subs;
 
         for (const auto& sub : archive_subs) {
             report_pct(last_pct, "Querying Arctic Shift r/" + sub + " posts...");
@@ -772,6 +791,8 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
                 } catch (const JsonParseError& ex) {
                     report.warnings.push_back(std::string("Arctic Shift posts JSON parse error: ") + ex.what());
                 }
+            } else if (p_resp.status_code == 422 || p_resp.status_code >= 500) {
+                fallback_fast_scan_subs.insert(sub);
             } else {
                 report.warnings.push_back("Arctic Shift posts query failed (" +
                                           std::to_string(p_resp.status_code) + ") for r/" + sub +
@@ -797,10 +818,56 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
                 } catch (const JsonParseError& ex) {
                     report.warnings.push_back(std::string("Arctic Shift comments JSON parse error: ") + ex.what());
                 }
+            } else if (c_resp.status_code == 422 || c_resp.status_code >= 500) {
+                fallback_fast_scan_subs.insert(sub);
             } else {
                 report.warnings.push_back("Arctic Shift comments query failed (" +
                                           std::to_string(c_resp.status_code) + ") for r/" + sub +
                                           ": " + make_snippet(c_resp.error.empty() ? c_resp.body : c_resp.error));
+            }
+            sleep_politely();
+        }
+
+        // Fast-index fallback when Arctic Shift full-text query times out (422):
+        // scan recent posts/comments (limit=100) without full-text filter and match locally
+        for (const auto& sub : fallback_fast_scan_subs) {
+            report_pct(last_pct, "Fast-scanning recent r/" + sub + " posts & comments...");
+            std::string fast_p =
+                "https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=" +
+                url_encode(sub) + "&limit=100";
+            HttpResponse fp_resp = http_.get(fast_p);
+            if (fp_resp.ok()) {
+                try {
+                    JsonValue parsed = JsonValue::parse(fp_resp.body);
+                    const JsonValue& data = parsed.get("data");
+                    if (data.is_array()) {
+                        for (const auto& item : data.as_array()) {
+                            flat_archive_items.push_back(item);
+                            const std::string& pid = item.get("id").as_string();
+                            const std::string& title = item.get("title").as_string();
+                            if (!pid.empty() && count_token_hits(title, tokenize_query(options.query)) > 0) {
+                                post_ids_to_crawl.insert(pid);
+                            }
+                        }
+                    }
+                } catch (const JsonParseError&) {}
+            }
+            sleep_politely();
+
+            std::string fast_c =
+                "https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=" +
+                url_encode(sub) + "&limit=100";
+            HttpResponse fc_resp = http_.get(fast_c);
+            if (fc_resp.ok()) {
+                try {
+                    JsonValue parsed = JsonValue::parse(fc_resp.body);
+                    const JsonValue& data = parsed.get("data");
+                    if (data.is_array()) {
+                        for (const auto& item : data.as_array()) {
+                            flat_archive_items.push_back(item);
+                        }
+                    }
+                } catch (const JsonParseError&) {}
             }
             sleep_politely();
         }
