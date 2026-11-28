@@ -46,9 +46,12 @@ jobs:
             BIN="./build/${{ matrix.build_type }}/link_scraper${{ matrix.exe_ext }}"
           fi
           "$BIN" --help
-          OUT=$("$BIN" --input-file tests/sample_reddit_thread.json -q "C++" --no-verify --json)
+          OUT=$("$BIN" --input-file tests/sample_reddit_thread.json -q "C++" --no-verify --json -o ci_results.txt)
           echo "$OUT"
           echo "$OUT" | grep -q "https://t.me/+CppGroupInvite99"
+          grep -q "link | members | members online" ci_results.txt
+          grep -q "https://t.me/+CppGroupInvite99" ci_results.txt
+          rm -f ci_results.txt
           if echo "$OUT" | grep -q "t.me/s/cpp_channel"; then
             echo "ERROR: Channel preview URL leaked into group output"
             exit 1

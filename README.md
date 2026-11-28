@@ -31,9 +31,15 @@ ctest --test-dir build --output-on-failure
 
 By default (`--source auto`), `link_scraper` searches **PullPush** (Pushshift-compatible) and **Arctic Shift** (`arctic-shift.photon-reddit.com`) without requiring any Reddit API keys. If `REDDIT_CLIENT_ID` and `REDDIT_CLIENT_SECRET` are set, it uses `oauth.reddit.com`.
 
+All matched group links are automatically saved to `output.txt` (or a custom path via `-o`, supporting `.txt`, `.csv`, or `.json`) with `link`, `members`, and `members online`.
+
 ```powershell
-# Search indexed Reddit archives (Arctic Shift + PullPush) for Telegram groups
+# Search indexed Reddit archives (Arctic Shift + PullPush) and write to output.txt
 .\build\link_scraper.exe "python" -v
+
+# Save results to a custom CSV or JSON file
+.\build\link_scraper.exe -q "python" -r TelegramGroups --source arctic-shift -o groups.csv
+.\build\link_scraper.exe -q "python" -r TelegramGroups --source arctic-shift -o groups.json
 
 # Query Arctic Shift specifically on a subreddit (posts, comments, and post comment trees)
 .\build\link_scraper.exe -q "python" -r TelegramGroups --source arctic-shift -v

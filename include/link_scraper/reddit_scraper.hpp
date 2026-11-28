@@ -40,6 +40,8 @@ struct GroupLinkResult {
     std::string group_title;
     std::string group_extra;
     std::string group_description;
+    int members = -1;
+    int members_online = -1;
     std::string reddit_source_type;       // "post", "post_url", or "comment"
     std::string reddit_subreddit;
     std::string reddit_post_title;

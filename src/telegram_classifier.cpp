@@ -102,6 +102,40 @@ bool ends_with_ci(std::string_view s, std::string_view suffix) {
     return to_lower_ascii(s.substr(s.size() - suffix.size())) == to_lower_ascii(suffix);
 }
 
+int parse_grouped_int(std::string_view num_str) {
+    std::string digits;
+    digits.reserve(num_str.size());
+    for (unsigned char c : num_str) {
+        if (std::isdigit(c)) {
+            digits.push_back(static_cast<char>(c));
+        }
+    }
+    if (digits.empty()) return -1;
+    try {
+        return std::stoi(digits);
+    } catch (...) {
+        return -1;
+    }
+}
+
+void parse_member_counts(std::string_view extra, int& members, int& members_online) {
+    members = -1;
+    members_online = -1;
+    if (extra.empty()) return;
+
+    std::string s(extra);
+    static const std::regex kMembersRe(R"((\d[\d\s,\.]*)\s+members?\b)", std::regex::icase);
+    static const std::regex kOnlineRe(R"((\d[\d\s,\.]*)\s+online\b)", std::regex::icase);
+
+    std::smatch m;
+    if (std::regex_search(s, m, kMembersRe)) {
+        members = parse_grouped_int(m[1].str());
+    }
+    if (std::regex_search(s, m, kOnlineRe)) {
+        members_online = parse_grouped_int(m[1].str());
+    }
+}
+
 }  // namespace
 
 bool TelegramClassifier::passes_static_group_filter(
@@ -182,6 +216,7 @@ VerificationResult TelegramClassifier::classify_preview_html(
         low_action.find("join group") != std::string::npos ||
         low_action.find("view group") != std::string::npos) {
         res.type = TelegramEntityType::Group;
+        parse_member_counts(res.extra, res.members, res.members_online);
         return res;
     }
 

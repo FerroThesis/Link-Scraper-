@@ -189,6 +189,8 @@ void test_group_classification() {
     auto g_res = TelegramClassifier::classify_preview_html(group_html, TelegramLinkKind::PublicHandle, "cpp_hangout");
     check(g_res.type == TelegramEntityType::Group, "Classify members HTML as Group");
     check(g_res.title == "C++ Devs Hangout", "Extract group title");
+    check(g_res.members == 1420, "Parse grouped members count (1 420 -> 1420)");
+    check(g_res.members_online == 35, "Parse members online count (35)");
 
     const std::string channel_html = R"(
         <div class="tgme_page_title"><span dir="auto">Daily Tech News</span></div>
@@ -517,6 +519,8 @@ void test_oauth_and_arctic_shift_formats() {
                   "Arctic Shift link_id comment extracted obfuscated group link");
             check(arch_report.results[0].reddit_post_title == "Python Study Telegram Group",
                   "Arctic Shift comment inherited post title via link_id");
+            check(arch_report.results[0].members == 120, "GroupResult carries parsed members count");
+            check(arch_report.results[0].members_online == -1, "GroupResult uses -1 when online count absent");
         }
     }
 }

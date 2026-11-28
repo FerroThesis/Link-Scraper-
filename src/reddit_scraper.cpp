@@ -465,6 +465,8 @@ ScrapeReport RedditScraper::scan_json(
             cand.group_title = vr.title;
             cand.group_extra = vr.extra;
             cand.group_description = vr.description;
+            cand.members = vr.members;
+            cand.members_online = vr.members_online;
 
             bool accept = (vr.type == TelegramEntityType::Group) ||
                           (options.include_unverified && vr.type == TelegramEntityType::Unknown);

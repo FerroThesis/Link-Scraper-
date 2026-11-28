@@ -20,6 +20,8 @@ struct VerificationResult {
     std::string title;
     std::string extra;        // e.g. "1,234 members, 18 online"
     std::string description;
+    int members = -1;         // -1 if unavailable
+    int members_online = -1;  // -1 if unavailable
     bool is_group() const { return type == TelegramEntityType::Group; }
 };
 
