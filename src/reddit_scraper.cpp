@@ -739,17 +739,17 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
         if (has_query) {
             pp_urls = {
                 "https://api.pullpush.io/reddit/search/comment/?q=" +
-                    url_encode(options.query + " t.me") + sub_param + "&size=25",
+                    url_encode(options.query + " t.me") + sub_param + "&size=100",
                 "https://api.pullpush.io/reddit/search/comment/?q=" +
-                    url_encode(options.query + " telegram") + sub_param + "&size=25",
+                    url_encode(options.query + " telegram") + sub_param + "&size=100",
                 "https://api.pullpush.io/reddit/search/submission/?q=" +
-                    url_encode(options.query + " telegram") + sub_param + "&size=25"
+                    url_encode(options.query + " telegram") + sub_param + "&size=100"
             };
         } else {
             pp_urls = {
-                "https://api.pullpush.io/reddit/search/comment/?q=t.me" + sub_param + "&size=25",
-                "https://api.pullpush.io/reddit/search/comment/?q=telegram" + sub_param + "&size=25",
-                "https://api.pullpush.io/reddit/search/submission/?q=t.me" + sub_param + "&size=25"
+                "https://api.pullpush.io/reddit/search/comment/?q=t.me" + sub_param + "&size=100",
+                "https://api.pullpush.io/reddit/search/comment/?q=telegram" + sub_param + "&size=100",
+                "https://api.pullpush.io/reddit/search/submission/?q=t.me" + sub_param + "&size=100"
             };
         }
 
@@ -881,51 +881,75 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
             }
         }
 
-        // Fast-index fallback / recent subreddit scan (limit=100 without full-text filter)
+        // Fast-index fallback / recent subreddit scan (paginates limit=100 using before=created_utc)
+        int pages = std::max(1, options.max_pages);
+        int total_page_steps = static_cast<int>(fallback_fast_scan_subs.size()) * pages * 2;
+        int done_page_steps = 0;
+
         for (const auto& sub : fallback_fast_scan_subs) {
-            report_pct(last_pct, "Fast-scanning recent r/" + sub + " posts & comments...");
-            std::string fast_p =
-                "https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=" +
-                url_encode(sub) + "&limit=100";
-            HttpResponse fp_resp = http_.get(fast_p);
-            if (fp_resp.ok()) {
-                try {
-                    JsonValue parsed = JsonValue::parse(fp_resp.body);
-                    const JsonValue& data = parsed.get("data");
-                    if (data.is_array()) {
-                        for (const auto& item : data.as_array()) {
-                            flat_archive_items.push_back(item);
-                            const std::string& pid = item.get("id").as_string();
-                            const std::string& title = item.get("title").as_string();
-                            if (!pid.empty() &&
-                                (!has_query || count_token_hits(title, tokenize_query(options.query)) > 0)) {
-                                // Only crawl post comments in keyword mode or if post has comments
-                                if (has_query || item.get("num_comments").as_int(0) > 0) {
-                                    post_ids_to_crawl.insert(pid);
+            auto paginate_fast = [&](bool is_comments) {
+                std::int64_t before_ts = 0;
+                for (int page = 0; page < pages; ++page) {
+                    ++done_page_steps;
+                    int base_pct = std::max(last_pct, 40);
+                    int next_pct = 40 + (done_page_steps * 15) / std::max(1, total_page_steps);
+                    report_pct(std::max(base_pct, next_pct),
+                               std::string("Scanning r/") + sub + (is_comments ? " comments" : " posts") +
+                                   " (page " + std::to_string(page + 1) + "/" + std::to_string(pages) + ")...");
+
+                    std::string url =
+                        std::string("https://arctic-shift.photon-reddit.com/api/") +
+                        (is_comments ? "comments" : "posts") +
+                        "/search?subreddit=" + url_encode(sub) + "&limit=100";
+                    if (before_ts > 0) {
+                        url += "&before=" + std::to_string(before_ts);
+                    }
+
+                    HttpResponse resp = http_.get(url);
+                    if (!resp.ok()) {
+                        break;
+                    }
+
+                    std::size_t count = 0;
+                    std::int64_t oldest_ts = before_ts;
+                    try {
+                        JsonValue parsed = JsonValue::parse(resp.body);
+                        const JsonValue& data = parsed.get("data");
+                        if (data.is_array()) {
+                            const auto& arr = data.as_array();
+                            count = arr.size();
+                            for (const auto& item : arr) {
+                                flat_archive_items.push_back(item);
+                                std::int64_t ts = item.get("created_utc").as_int(0);
+                                if (ts > 0 && (oldest_ts == 0 || ts < oldest_ts)) {
+                                    oldest_ts = ts;
+                                }
+                                if (!is_comments) {
+                                    const std::string& pid = item.get("id").as_string();
+                                    const std::string& title = item.get("title").as_string();
+                                    if (!pid.empty() &&
+                                        (!has_query || count_token_hits(title, tokenize_query(options.query)) > 0)) {
+                                        if (has_query || item.get("num_comments").as_int(0) > 0) {
+                                            post_ids_to_crawl.insert(pid);
+                                        }
+                                    }
                                 }
                             }
                         }
+                    } catch (const JsonParseError&) {
+                        break;
                     }
-                } catch (const JsonParseError&) {}
-            }
-            sleep_politely();
+                    sleep_politely();
 
-            std::string fast_c =
-                "https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=" +
-                url_encode(sub) + "&limit=100";
-            HttpResponse fc_resp = http_.get(fast_c);
-            if (fc_resp.ok()) {
-                try {
-                    JsonValue parsed = JsonValue::parse(fc_resp.body);
-                    const JsonValue& data = parsed.get("data");
-                    if (data.is_array()) {
-                        for (const auto& item : data.as_array()) {
-                            flat_archive_items.push_back(item);
-                        }
+                    if (count < 100 || oldest_ts <= 0 || (before_ts > 0 && oldest_ts >= before_ts)) {
+                        break;
                     }
-                } catch (const JsonParseError&) {}
-            }
-            sleep_politely();
+                    before_ts = oldest_ts;
+                }
+            };
+
+            paginate_fast(false);
+            paginate_fast(true);
         }
 
         // Crawl comments belonging to matched Arctic Shift posts via link_id
@@ -937,7 +961,7 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
             if (options.max_posts > 0 && crawled >= options.max_posts) break;
             ++crawled;
             if (total_crawl > 0) {
-                report_pct(40 + (crawled * 25) / total_crawl,
+                report_pct(55 + (crawled * 10) / total_crawl,
                            "Crawling post comments (" + std::to_string(crawled) + "/" +
                                std::to_string(total_crawl) + ")...");
             }

@@ -605,6 +605,54 @@ void test_oauth_and_arctic_shift_formats() {
                   "Subreddit-only mode extracted expected URL");
         }
     }
+
+    // Multi-page pagination (>100 items via before=created_utc)
+    {
+        MockHttpClient page_mock;
+        // Build 100 dummy comments on page 1 so pagination continues to page 2
+        std::string page1 = R"({"data":[)";
+        for (int i = 0; i < 100; ++i) {
+            if (i > 0) page1.push_back(',');
+            page1 += R"({"id":"d)" + std::to_string(i) + R"(","created_utc":)" +
+                     std::to_string(2000 - i) + R"(,"body":"nothing here","author":"u","score":1})";
+        }
+        page1 += "]}";
+
+        page_mock.routes["https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=BigSub&body=t.me&limit=25"] = HttpResponse{
+            422, R"({"data":null,"error":"Timeout"})", ""
+        };
+        page_mock.routes["https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=BigSub&body=joinchat&limit=25"] = HttpResponse{
+            422, R"({"data":null,"error":"Timeout"})", ""
+        };
+        page_mock.routes["https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=BigSub&limit=100"] = HttpResponse{
+            200, R"({"data":[]})", ""
+        };
+        page_mock.routes["https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=BigSub&limit=100"] = HttpResponse{
+            200, page1, ""
+        };
+        page_mock.routes["https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=BigSub&limit=100&before=1901"] = HttpResponse{
+            200,
+            R"({"data":[{"id":"c_page2","created_utc":1850,"body":"Group: t[.]me/+Page2Group99","author":"u2","score":3}]})",
+            ""
+        };
+        page_mock.routes["https://t.me/+Page2Group99"] = HttpResponse{
+            200,
+            R"(<div class="tgme_page_title">Page 2 Group</div><div class="tgme_page_extra">450 members, 9 online</div><a class="tgme_action_button_new">Join Group</a>)",
+            ""
+        };
+
+        RedditScraper page_scraper(page_mock);
+        ScrapeOptions page_opts;
+        page_opts.subreddits = {"BigSub"};
+        page_opts.source = "arctic-shift";
+        page_opts.max_pages = 3;
+        page_opts.request_delay_ms = 0;
+
+        ScrapeReport page_report = page_scraper.search(page_opts);
+        check(page_report.comments_scanned == 101, "Multi-page pagination scanned 101 comments (>100)");
+        check(page_report.results.size() == 1 && page_report.results[0].telegram_url == "https://t.me/+Page2Group99",
+              "Multi-page pagination extracted group link from page 2");
+    }
 }
 
 }  // namespace
