@@ -29,23 +29,29 @@ ctest --test-dir build --output-on-failure
 
 ## Usage
 
+By default (`--source auto`), `link_scraper` searches **PullPush** (Pushshift-compatible) and **Arctic Shift** (`arctic-shift.photon-reddit.com`) without requiring any Reddit API keys. If `REDDIT_CLIENT_ID` and `REDDIT_CLIENT_SECRET` are set, it uses `oauth.reddit.com`.
+
 ```powershell
-# Optional: configure Reddit OAuth2 app credentials for oauth.reddit.com
+# Search indexed Reddit archives (Arctic Shift + PullPush) for Telegram groups
+.\build\link_scraper.exe "python" -v
+
+# Query Arctic Shift specifically on a subreddit (posts, comments, and post comment trees)
+.\build\link_scraper.exe -q "python" -r TelegramGroups --source arctic-shift -v
+
+# Query PullPush (Pushshift) directly
+.\build\link_scraper.exe -q "rust" --source pullpush -v
+
+# Search multiple subreddits and output JSON
+.\build\link_scraper.exe -q "c++" -r cpp -r TelegramGroups -n 10 --json
+
+# Optional: use official Reddit OAuth2 (oauth.reddit.com)
 $env:REDDIT_CLIENT_ID = "your_client_id"
 $env:REDDIT_CLIENT_SECRET = "your_client_secret"
-
-# Search Reddit for Telegram groups matching "c++ programming"
 .\build\link_scraper.exe "c++ programming" -v
-
-# Restrict to a specific subreddit and return JSON
-.\build\link_scraper.exe -q "rust" -r TelegramGroups -r rust --json
-
-# Query Arctic Shift indexed Reddit archives directly
-.\build\link_scraper.exe -q "python" -r TelegramGroups --source arctic-shift -v
 
 # Offline / fast heuristic mode (skip live t.me verification)
 .\build\link_scraper.exe "machine learning" --no-verify
 
 # Scan a saved Reddit JSON payload
-.\build\link_scraper.exe --input-file thread.json -q "python" --no-verify
+.\build\link_scraper.exe --input-file tests/sample_reddit_thread.json -q "C++" --no-verify -v
 ```

@@ -263,7 +263,8 @@ HttpResponse WinHttpClient::get(
         int retry_after = 0;
         resp = request_once("GET", url, "", headers, retry_after);
         bool transient = !resp.error.empty() || resp.status_code == 429 ||
-                         (resp.status_code >= 500 && resp.status_code < 600);
+                         (resp.status_code >= 500 && resp.status_code < 600) ||
+                         (resp.status_code == 422 && resp.body.find("Timeout") != std::string::npos);
         if (!transient || attempt == max_retries_) {
             break;
         }

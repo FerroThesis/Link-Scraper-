@@ -466,6 +466,47 @@ void test_oauth_and_arctic_shift_formats() {
         check(inherited_report.results[0].telegram_url == "https://t.me/+InheritedGroup1",
               "Inherited context group URL matches");
     }
+
+    // Arctic Shift post search + link_id comment crawl + PullPush fallback
+    {
+        MockHttpClient arch_mock;
+        arch_mock.routes["https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=TelegramGroups&title=python&limit=10"] = HttpResponse{
+            200,
+            R"({"data":[{"id":"p42","title":"Python Study Telegram Group","selftext":"","subreddit":"TelegramGroups","permalink":"/r/TelegramGroups/comments/p42/","author":"op","score":9}]})",
+            ""
+        };
+        arch_mock.routes["https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=TelegramGroups&body=python&limit=10"] = HttpResponse{
+            200,
+            R"({"data":[]})",
+            ""
+        };
+        arch_mock.routes["https://arctic-shift.photon-reddit.com/api/comments/search?link_id=p42&limit=100"] = HttpResponse{
+            200,
+            R"({"data":[{"id":"c42","link_id":"t3_p42","body":"Link is t(dot)me/+ArcticLinkId99","author":"commenter","score":4}]})",
+            ""
+        };
+        arch_mock.routes["https://t.me/+ArcticLinkId99"] = HttpResponse{
+            200,
+            R"(<div class="tgme_page_title">Python Arctic Group</div><div class="tgme_page_extra">120 members</div><a class="tgme_action_button_new">Join Group</a>)",
+            ""
+        };
+
+        RedditScraper arch_scraper(arch_mock);
+        ScrapeOptions arch_opts;
+        arch_opts.query = "python";
+        arch_opts.subreddits = {"TelegramGroups"};
+        arch_opts.source = "arctic-shift";
+        arch_opts.request_delay_ms = 0;
+
+        ScrapeReport arch_report = arch_scraper.search(arch_opts);
+        check(arch_report.results.size() == 1, "Arctic Shift post + link_id comment crawl returned 1 group link");
+        if (!arch_report.results.empty()) {
+            check(arch_report.results[0].telegram_url == "https://t.me/+ArcticLinkId99",
+                  "Arctic Shift link_id comment extracted obfuscated group link");
+            check(arch_report.results[0].reddit_post_title == "Python Study Telegram Group",
+                  "Arctic Shift comment inherited post title via link_id");
+        }
+    }
 }
 
 }  // namespace
