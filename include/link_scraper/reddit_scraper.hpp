@@ -20,8 +20,9 @@ struct ScrapeOptions {
     std::string sort = "relevance";       // relevance, top, new, comments
     std::string time_filter = "all";      // hour, day, week, month, year, all
     int max_posts = 20;                   // Max Reddit posts to crawl comment trees for
-    int max_pages = 5;                    // Max archive pages (100 items/page) to scan per subreddit
+    int max_pages = 20;                   // Max comment pages (100 comments/page) to scan per subreddit
     int max_results = 25;                 // Max final group links to return
+    bool include_posts = false;           // Also paginate posts in subreddit-only archive scans
     bool verify_groups = true;            // Verify via t.me preview page that target is a Group
     bool include_unverified = false;      // When verify_groups=true, keep Unknown targets if true
     int request_delay_ms = 500;           // Polite delay between API requests

@@ -41,8 +41,8 @@ All matched group links are automatically saved to `output.txt` (or a custom pat
 .\build\link_scraper.exe -q "python" -r TelegramGroups --source arctic-shift -o groups.csv
 .\build\link_scraper.exe -q "python" -r TelegramGroups --source arctic-shift -o groups.json
 
-# Search an entire subreddit across up to 10 pages (1,000 posts + 1,000 comments)
-.\build\link_scraper.exe -r InfluencerNSFW_global --source arctic-shift --max-pages 10 -v
+# Focus on comments: default scans up to 20 comment pages (2,000 comments); raise with --max-pages
+.\build\link_scraper.exe -r InfluencerNSFW_global --source arctic-shift --max-pages 50 -v
 
 # Query Arctic Shift specifically on a subreddit with a keyword
 .\build\link_scraper.exe -q "python" -r TelegramGroups --source arctic-shift -v

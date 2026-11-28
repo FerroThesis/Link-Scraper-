@@ -881,21 +881,26 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
             }
         }
 
-        // Fast-index fallback / recent subreddit scan (paginates limit=100 using before=created_utc)
+        // Comment-focused fast-index scan: paginates limit=100 comments using before=created_utc.
+        // Only fetches posts when a keyword query is matching post titles or --include-posts is set.
         int pages = std::max(1, options.max_pages);
-        int total_page_steps = static_cast<int>(fallback_fast_scan_subs.size()) * pages * 2;
+        bool scan_posts_pages = has_query || options.include_posts;
+        int post_pages = scan_posts_pages ? (options.include_posts ? pages : 1) : 0;
+        int total_page_steps = static_cast<int>(fallback_fast_scan_subs.size()) * (pages + post_pages);
         int done_page_steps = 0;
 
         for (const auto& sub : fallback_fast_scan_subs) {
-            auto paginate_fast = [&](bool is_comments) {
+            auto paginate_fast = [&](bool is_comments, int max_p) {
                 std::int64_t before_ts = 0;
-                for (int page = 0; page < pages; ++page) {
+                std::size_t sub_items = 0;
+                for (int page = 0; page < max_p; ++page) {
                     ++done_page_steps;
                     int base_pct = std::max(last_pct, 40);
-                    int next_pct = 40 + (done_page_steps * 15) / std::max(1, total_page_steps);
+                    int next_pct = 40 + (done_page_steps * 20) / std::max(1, total_page_steps);
                     report_pct(std::max(base_pct, next_pct),
                                std::string("Scanning r/") + sub + (is_comments ? " comments" : " posts") +
-                                   " (page " + std::to_string(page + 1) + "/" + std::to_string(pages) + ")...");
+                                   " (page " + std::to_string(page + 1) + "/" + std::to_string(max_p) +
+                                   (sub_items > 0 ? (", " + std::to_string(sub_items) + " scanned") : "") + ")...");
 
                     std::string url =
                         std::string("https://arctic-shift.photon-reddit.com/api/") +
@@ -918,6 +923,7 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
                         if (data.is_array()) {
                             const auto& arr = data.as_array();
                             count = arr.size();
+                            sub_items += count;
                             for (const auto& item : arr) {
                                 flat_archive_items.push_back(item);
                                 std::int64_t ts = item.get("created_utc").as_int(0);
@@ -948,8 +954,10 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
                 }
             };
 
-            paginate_fast(false);
-            paginate_fast(true);
+            if (post_pages > 0) {
+                paginate_fast(false, post_pages);
+            }
+            paginate_fast(true, pages);
         }
 
         // Crawl comments belonging to matched Arctic Shift posts via link_id
@@ -961,7 +969,7 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
             if (options.max_posts > 0 && crawled >= options.max_posts) break;
             ++crawled;
             if (total_crawl > 0) {
-                report_pct(55 + (crawled * 10) / total_crawl,
+                report_pct(60 + (crawled * 5) / total_crawl,
                            "Crawling post comments (" + std::to_string(crawled) + "/" +
                                std::to_string(total_crawl) + ")...");
             }

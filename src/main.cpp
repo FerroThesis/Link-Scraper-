@@ -31,7 +31,8 @@ void print_usage(const char* prog) {
               << "  -s, --sort <mode>           Sort: relevance, top, new, comments (default: relevance)\n"
               << "  -t, --time <window>         Time filter: hour, day, week, month, year, all (default: all)\n"
               << "  -p, --max-posts <n>         Max Reddit threads to crawl comments from (default: 20)\n"
-              << "      --max-pages <n>         Max archive pages of 100 items to scan (default: 5 = 500 posts + 500 comments)\n"
+              << "      --max-pages <n>         Max comment pages of 100 items to scan (default: 20 = 2,000 comments)\n"
+              << "      --include-posts         Also scan archive post pages in subreddit-only mode\n"
               << "  -n, --limit <n>             Max group links to return (default: 25)\n"
               << "      --no-verify             Skip live t.me group verification (use static filters only)\n"
               << "      --include-unverified    Keep links whose t.me preview type is unknown\n"
@@ -206,6 +207,8 @@ int main(int argc, char** argv) {
                 options.max_posts = std::stoi(need_val(arg));
             } else if (arg == "--max-pages" || arg == "--pages") {
                 options.max_pages = std::stoi(need_val(arg));
+            } else if (arg == "--include-posts") {
+                options.include_posts = true;
             } else if (arg == "-n" || arg == "--limit") {
                 options.max_results = std::stoi(need_val(arg));
             } else if (arg == "--no-verify") {
