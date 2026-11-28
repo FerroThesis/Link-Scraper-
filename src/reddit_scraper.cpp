@@ -585,13 +585,18 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
     }
 
     int planned_search_reqs = 0;
+    bool has_query = !options.query.empty();
     if (use_reddit_direct) {
-        planned_search_reqs += options.subreddits.empty()
-                                   ? 4
-                                   : static_cast<int>(options.subreddits.size()) * 3;
+        if (options.subreddits.empty()) {
+            planned_search_reqs += 4;
+        } else {
+            planned_search_reqs += static_cast<int>(options.subreddits.size()) * (has_query ? 3 : 2);
+        }
     }
     if (use_pullpush) planned_search_reqs += 3;
-    if (use_arctic_shift) planned_search_reqs += static_cast<int>(archive_subs.size()) * 2;
+    if (use_arctic_shift) {
+        planned_search_reqs += static_cast<int>(archive_subs.size()) * (has_query ? 2 : 3);
+    }
     if (planned_search_reqs <= 0) planned_search_reqs = 1;
     int completed_search_reqs = 0;
 
@@ -603,9 +608,14 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
 
     if (use_reddit_direct) {
         std::vector<std::string> search_queries;
-        search_queries.push_back(options.query + " telegram");
-        search_queries.push_back(options.query + " t.me");
-        search_queries.push_back(options.query);
+        if (has_query) {
+            search_queries.push_back(options.query + " telegram");
+            search_queries.push_back(options.query + " t.me");
+            search_queries.push_back(options.query);
+        } else {
+            search_queries.push_back("t.me");
+            search_queries.push_back("telegram");
+        }
 
         std::vector<std::string> endpoints;
         if (options.subreddits.empty()) {
@@ -617,7 +627,8 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
                     "&limit=25&raw_json=1");
             }
             endpoints.push_back(
-                reddit_host + "/search.json?q=" + url_encode(options.query + " telegram") +
+                reddit_host + "/search.json?q=" +
+                url_encode(has_query ? (options.query + " telegram") : "t.me") +
                 "&type=comment&sort=" + url_encode(options.sort) +
                 "&t=" + url_encode(options.time_filter) +
                 "&limit=25&raw_json=1");
@@ -718,20 +729,29 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
         }
     }
 
-    // PullPush (Pushshift-compatible API): supports global keyword search across comments & submissions
+    // PullPush (Pushshift-compatible API): supports global or subreddit keyword search
     if (use_pullpush) {
         std::string sub_param;
         if (!options.subreddits.empty()) {
             sub_param = "&subreddit=" + url_encode(options.subreddits.front());
         }
-        std::vector<std::string> pp_urls = {
-            "https://api.pullpush.io/reddit/search/comment/?q=" +
-                url_encode(options.query + " t.me") + sub_param + "&size=25",
-            "https://api.pullpush.io/reddit/search/comment/?q=" +
-                url_encode(options.query + " telegram") + sub_param + "&size=25",
-            "https://api.pullpush.io/reddit/search/submission/?q=" +
-                url_encode(options.query + " telegram") + sub_param + "&size=25"
-        };
+        std::vector<std::string> pp_urls;
+        if (has_query) {
+            pp_urls = {
+                "https://api.pullpush.io/reddit/search/comment/?q=" +
+                    url_encode(options.query + " t.me") + sub_param + "&size=25",
+                "https://api.pullpush.io/reddit/search/comment/?q=" +
+                    url_encode(options.query + " telegram") + sub_param + "&size=25",
+                "https://api.pullpush.io/reddit/search/submission/?q=" +
+                    url_encode(options.query + " telegram") + sub_param + "&size=25"
+            };
+        } else {
+            pp_urls = {
+                "https://api.pullpush.io/reddit/search/comment/?q=t.me" + sub_param + "&size=25",
+                "https://api.pullpush.io/reddit/search/comment/?q=telegram" + sub_param + "&size=25",
+                "https://api.pullpush.io/reddit/search/submission/?q=t.me" + sub_param + "&size=25"
+            };
+        }
 
         for (std::size_t pi = 0; pi < pp_urls.size(); ++pi) {
             report_pct(last_pct, "Querying PullPush (" + std::to_string(pi + 1) + "/" +
@@ -769,67 +789,99 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
         std::set<std::string> fallback_fast_scan_subs;
 
         for (const auto& sub : archive_subs) {
-            report_pct(last_pct, "Querying Arctic Shift r/" + sub + " posts...");
-            std::string p_url =
-                "https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=" +
-                url_encode(sub) + "&title=" + url_encode(options.query) + "&limit=10";
-            HttpResponse p_resp = http_.get(p_url);
-            advance_search_progress("Querying Arctic Shift r/" + sub + " posts...");
-            if (p_resp.ok()) {
-                try {
-                    JsonValue parsed = JsonValue::parse(p_resp.body);
-                    const JsonValue& data = parsed.get("data");
-                    if (data.is_array()) {
-                        for (const auto& item : data.as_array()) {
-                            flat_archive_items.push_back(item);
-                            const std::string& pid = item.get("id").as_string();
-                            if (!pid.empty()) {
-                                post_ids_to_crawl.insert(pid);
+            if (has_query) {
+                report_pct(last_pct, "Querying Arctic Shift r/" + sub + " posts...");
+                std::string p_url =
+                    "https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=" +
+                    url_encode(sub) + "&title=" + url_encode(options.query) + "&limit=10";
+                HttpResponse p_resp = http_.get(p_url);
+                advance_search_progress("Querying Arctic Shift r/" + sub + " posts...");
+                if (p_resp.ok()) {
+                    try {
+                        JsonValue parsed = JsonValue::parse(p_resp.body);
+                        const JsonValue& data = parsed.get("data");
+                        if (data.is_array()) {
+                            for (const auto& item : data.as_array()) {
+                                flat_archive_items.push_back(item);
+                                const std::string& pid = item.get("id").as_string();
+                                if (!pid.empty()) {
+                                    post_ids_to_crawl.insert(pid);
+                                }
                             }
                         }
+                    } catch (const JsonParseError& ex) {
+                        report.warnings.push_back(std::string("Arctic Shift posts JSON parse error: ") + ex.what());
                     }
-                } catch (const JsonParseError& ex) {
-                    report.warnings.push_back(std::string("Arctic Shift posts JSON parse error: ") + ex.what());
+                } else if (p_resp.status_code == 422 || p_resp.status_code >= 500) {
+                    fallback_fast_scan_subs.insert(sub);
+                } else {
+                    report.warnings.push_back("Arctic Shift posts query failed (" +
+                                              std::to_string(p_resp.status_code) + ") for r/" + sub +
+                                              ": " + make_snippet(p_resp.error.empty() ? p_resp.body : p_resp.error));
                 }
-            } else if (p_resp.status_code == 422 || p_resp.status_code >= 500) {
-                fallback_fast_scan_subs.insert(sub);
-            } else {
-                report.warnings.push_back("Arctic Shift posts query failed (" +
-                                          std::to_string(p_resp.status_code) + ") for r/" + sub +
-                                          ": " + make_snippet(p_resp.error.empty() ? p_resp.body : p_resp.error));
-            }
-            sleep_politely();
+                sleep_politely();
 
-            report_pct(last_pct, "Querying Arctic Shift r/" + sub + " comments...");
-            std::string c_url =
-                "https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=" +
-                url_encode(sub) + "&body=" + url_encode(options.query) + "&limit=10";
-            HttpResponse c_resp = http_.get(c_url);
-            advance_search_progress("Querying Arctic Shift r/" + sub + " comments...");
-            if (c_resp.ok()) {
-                try {
-                    JsonValue parsed = JsonValue::parse(c_resp.body);
-                    const JsonValue& data = parsed.get("data");
-                    if (data.is_array()) {
-                        for (const auto& item : data.as_array()) {
-                            flat_archive_items.push_back(item);
+                report_pct(last_pct, "Querying Arctic Shift r/" + sub + " comments...");
+                std::string c_url =
+                    "https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=" +
+                    url_encode(sub) + "&body=" + url_encode(options.query) + "&limit=10";
+                HttpResponse c_resp = http_.get(c_url);
+                advance_search_progress("Querying Arctic Shift r/" + sub + " comments...");
+                if (c_resp.ok()) {
+                    try {
+                        JsonValue parsed = JsonValue::parse(c_resp.body);
+                        const JsonValue& data = parsed.get("data");
+                        if (data.is_array()) {
+                            for (const auto& item : data.as_array()) {
+                                flat_archive_items.push_back(item);
+                            }
                         }
+                    } catch (const JsonParseError& ex) {
+                        report.warnings.push_back(std::string("Arctic Shift comments JSON parse error: ") + ex.what());
                     }
-                } catch (const JsonParseError& ex) {
-                    report.warnings.push_back(std::string("Arctic Shift comments JSON parse error: ") + ex.what());
+                } else if (c_resp.status_code == 422 || c_resp.status_code >= 500) {
+                    fallback_fast_scan_subs.insert(sub);
+                } else {
+                    report.warnings.push_back("Arctic Shift comments query failed (" +
+                                              std::to_string(c_resp.status_code) + ") for r/" + sub +
+                                              ": " + make_snippet(c_resp.error.empty() ? c_resp.body : c_resp.error));
                 }
-            } else if (c_resp.status_code == 422 || c_resp.status_code >= 500) {
-                fallback_fast_scan_subs.insert(sub);
+                sleep_politely();
             } else {
-                report.warnings.push_back("Arctic Shift comments query failed (" +
-                                          std::to_string(c_resp.status_code) + ") for r/" + sub +
-                                          ": " + make_snippet(c_resp.error.empty() ? c_resp.body : c_resp.error));
+                // Subreddit-only mode: search for Telegram indicators directly and fast-scan recent activity
+                const std::vector<std::string> tg_terms = {"t.me", "joinchat"};
+                for (const auto& term : tg_terms) {
+                    report_pct(last_pct, "Searching r/" + sub + " comments for " + term + "...");
+                    std::string c_url =
+                        "https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=" +
+                        url_encode(sub) + "&body=" + url_encode(term) + "&limit=25";
+                    HttpResponse c_resp = http_.get(c_url);
+                    advance_search_progress("Searching r/" + sub + " comments...");
+                    if (c_resp.ok()) {
+                        try {
+                            JsonValue parsed = JsonValue::parse(c_resp.body);
+                            const JsonValue& data = parsed.get("data");
+                            if (data.is_array()) {
+                                for (const auto& item : data.as_array()) {
+                                    flat_archive_items.push_back(item);
+                                }
+                            }
+                        } catch (const JsonParseError& ex) {
+                            report.warnings.push_back(std::string("Arctic Shift comments JSON parse error: ") + ex.what());
+                        }
+                    } else if (c_resp.status_code == 422 || c_resp.status_code >= 500) {
+                        fallback_fast_scan_subs.insert(sub);
+                    }
+                    sleep_politely();
+                }
+
+                report_pct(last_pct, "Scanning recent r/" + sub + " posts & comments...");
+                fallback_fast_scan_subs.insert(sub);
+                advance_search_progress("Scanning recent r/" + sub + "...");
             }
-            sleep_politely();
         }
 
-        // Fast-index fallback when Arctic Shift full-text query times out (422):
-        // scan recent posts/comments (limit=100) without full-text filter and match locally
+        // Fast-index fallback / recent subreddit scan (limit=100 without full-text filter)
         for (const auto& sub : fallback_fast_scan_subs) {
             report_pct(last_pct, "Fast-scanning recent r/" + sub + " posts & comments...");
             std::string fast_p =
@@ -845,8 +897,12 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
                             flat_archive_items.push_back(item);
                             const std::string& pid = item.get("id").as_string();
                             const std::string& title = item.get("title").as_string();
-                            if (!pid.empty() && count_token_hits(title, tokenize_query(options.query)) > 0) {
-                                post_ids_to_crawl.insert(pid);
+                            if (!pid.empty() &&
+                                (!has_query || count_token_hits(title, tokenize_query(options.query)) > 0)) {
+                                // Only crawl post comments in keyword mode or if post has comments
+                                if (has_query || item.get("num_comments").as_int(0) > 0) {
+                                    post_ids_to_crawl.insert(pid);
+                                }
                             }
                         }
                     }

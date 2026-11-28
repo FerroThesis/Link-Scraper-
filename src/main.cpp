@@ -21,8 +21,9 @@
 namespace {
 
 void print_usage(const char* prog) {
-    std::cout << "Usage: " << prog << " [options] <keyword>\n\n"
-              << "Search Reddit posts and comments for Telegram group links (including obfuscated links).\n\n"
+    std::cout << "Usage: " << prog << " [options] [keyword]\n\n"
+              << "Search Reddit posts and comments for Telegram group links (including obfuscated links).\n"
+              << "Provide a keyword, one or more -r <subreddit> flags, or --input-file.\n\n"
               << "Options:\n"
               << "  -q, --query <keyword>       Keyword or group name to search for\n"
               << "  -r, --subreddit <name>      Restrict search to a subreddit (repeatable)\n"
@@ -246,7 +247,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (options.query.empty() && input_file.empty()) {
+    if (options.query.empty() && options.subreddits.empty() && input_file.empty()) {
         print_usage(argv[0]);
         return 1;
     }

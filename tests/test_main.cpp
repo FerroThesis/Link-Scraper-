@@ -568,6 +568,43 @@ void test_oauth_and_arctic_shift_formats() {
                   "Parsed members and online counts on fallback result");
         }
     }
+
+    // Subreddit-only mode (no keyword query: scans subreddit for any Telegram group links)
+    {
+        MockHttpClient sub_mock;
+        sub_mock.routes["https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=InfluencerNSFW_global&body=t.me&limit=25"] = HttpResponse{
+            200,
+            R"({"data":[{"id":"c901","link_title":"Some Post","subreddit":"InfluencerNSFW_global","body":"https://t.me/+SubOnlyGroup1","author":"u1","score":5}]})",
+            ""
+        };
+        sub_mock.routes["https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=InfluencerNSFW_global&body=joinchat&limit=25"] = HttpResponse{
+            200, R"({"data":[]})", ""
+        };
+        sub_mock.routes["https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=InfluencerNSFW_global&limit=100"] = HttpResponse{
+            200, R"({"data":[]})", ""
+        };
+        sub_mock.routes["https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=InfluencerNSFW_global&limit=100"] = HttpResponse{
+            200, R"({"data":[]})", ""
+        };
+        sub_mock.routes["https://t.me/+SubOnlyGroup1"] = HttpResponse{
+            200,
+            R"(<div class="tgme_page_title">Sub Only Group</div><div class="tgme_page_extra">250 members, 12 online</div><a class="tgme_action_button_new">Join Group</a>)",
+            ""
+        };
+
+        RedditScraper sub_scraper(sub_mock);
+        ScrapeOptions sub_opts;
+        sub_opts.subreddits = {"InfluencerNSFW_global"};
+        sub_opts.source = "arctic-shift";
+        sub_opts.request_delay_ms = 0;
+
+        ScrapeReport sub_report = sub_scraper.search(sub_opts);
+        check(sub_report.results.size() == 1, "Subreddit-only mode returned group link without -q keyword");
+        if (!sub_report.results.empty()) {
+            check(sub_report.results[0].telegram_url == "https://t.me/+SubOnlyGroup1",
+                  "Subreddit-only mode extracted expected URL");
+        }
+    }
 }
 
 }  // namespace
