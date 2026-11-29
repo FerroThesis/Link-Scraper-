@@ -35,11 +35,20 @@ bool contains_url(const std::vector<ExtractedLink>& links, const std::string& ur
 class MockHttpClient final : public IHttpClient {
 public:
     std::map<std::string, HttpResponse> routes;
+    std::map<std::string, std::vector<HttpResponse>> seq_routes;
     std::map<std::string, HttpResponse> post_routes;
 
     HttpResponse get(
         std::string_view url,
         const std::map<std::string, std::string>& = {}) override {
+        auto seq_it = seq_routes.find(std::string(url));
+        if (seq_it != seq_routes.end() && !seq_it->second.empty()) {
+            HttpResponse r = seq_it->second.front();
+            if (seq_it->second.size() > 1) {
+                seq_it->second.erase(seq_it->second.begin());
+            }
+            return r;
+        }
         auto it = routes.find(std::string(url));
         if (it != routes.end()) {
             return it->second;
@@ -679,6 +688,55 @@ void test_oauth_and_arctic_shift_formats() {
         check(global_report.results.size() == 1 &&
                   global_report.results[0].telegram_url == "https://t.me/+GlobalCryptoGroup1",
               "Global all-Reddit comment stream found group across arbitrary subreddit");
+    }
+
+    // AdaptiveThrottle AIMD pacing + 429 per-page retry recovery
+    {
+        AdaptiveThrottle throttle(500, 8000);
+        HttpResponse ok_resp{200, "", ""};
+        HttpResponse rl_resp{429, "", ""};
+        check(throttle.record_response(rl_resp) == true, "Throttle flags 429 as rate limit");
+        check(throttle.current_delay_ms() >= 1500, "Throttle backs off on 429");
+        int backed_off = throttle.current_delay_ms();
+        throttle.record_response(ok_resp);
+        throttle.record_response(ok_resp);
+        throttle.record_response(ok_resp);
+        check(throttle.current_delay_ms() < backed_off, "Throttle recovers delay after consecutive OKs");
+
+        MockHttpClient retry_mock;
+        std::string p1 = R"({"data":[)";
+        for (int i = 0; i < 100; ++i) {
+            if (i > 0) p1.push_back(',');
+            p1 += R"({"id":"r)" + std::to_string(i) + R"(","created_utc":)" +
+                  std::to_string(3000 - i) + R"(,"body":"none","author":"u","score":1})";
+        }
+        p1 += "]}";
+        retry_mock.routes["https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=RetrySub&body=t.me&limit=25"] =
+            HttpResponse{422, R"({"data":null,"error":"Timeout"})", ""};
+        retry_mock.routes["https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=RetrySub&limit=100"] =
+            HttpResponse{200, p1, ""};
+        retry_mock.seq_routes["https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=RetrySub&limit=100&before=2901"] = {
+            HttpResponse{429, "rate limited", ""},
+            HttpResponse{200, R"({"data":[{"id":"r_p2","created_utc":2850,"body":"t[.]me/+RecoveredGroup429","author":"u2","score":4}]})", ""}
+        };
+        retry_mock.routes["https://t.me/+RecoveredGroup429"] = HttpResponse{
+            200,
+            R"(<div class="tgme_page_title">Recovered Group</div><div class="tgme_page_extra">300 members, 7 online</div><a class="tgme_action_button_new">Join Group</a>)",
+            ""
+        };
+
+        RedditScraper retry_scraper(retry_mock);
+        ScrapeOptions retry_opts;
+        retry_opts.subreddits = {"RetrySub"};
+        retry_opts.source = "arctic-shift";
+        retry_opts.max_pages = 2;
+        retry_opts.request_delay_ms = 0;
+
+        ScrapeReport retry_report = retry_scraper.search(retry_opts);
+        check(retry_report.comments_scanned == 101, "429 retry recovery preserved pagination and scanned 101 comments");
+        check(retry_report.results.size() == 1 &&
+                  retry_report.results[0].telegram_url == "https://t.me/+RecoveredGroup429",
+              "429 retry recovery extracted group link from retried page 2");
     }
 }
 

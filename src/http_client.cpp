@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <random>
 #include <thread>
 
 #ifdef _WIN32
@@ -59,6 +60,78 @@ std::string base64_encode(std::string_view input) {
         out[out.size() - 1] = '=';
     }
     return out;
+}
+
+namespace {
+
+int jitter_ms(int max_jitter_ms) {
+    if (max_jitter_ms <= 0) return 0;
+    thread_local std::mt19937 rng{std::random_device{}()};
+    std::uniform_int_distribution<int> dist(0, max_jitter_ms);
+    return dist(rng);
+}
+
+bool is_permanent_rate_limit(const HttpResponse& resp) {
+    return resp.status_code == 429 &&
+           resp.body.find("does not provide free scraping resources") != std::string::npos;
+}
+
+}  // namespace
+
+AdaptiveThrottle::AdaptiveThrottle(int base_delay_ms, int max_delay_ms)
+    : base_delay_ms_(std::max(0, base_delay_ms)),
+      max_delay_ms_(base_delay_ms <= 0 ? 0 : std::max(base_delay_ms, max_delay_ms)),
+      current_delay_ms_(std::max(0, base_delay_ms)) {}
+
+void AdaptiveThrottle::before_request() const {
+    if (current_delay_ms_ <= 0) return;
+    int wait = current_delay_ms_ + jitter_ms(std::min(250, current_delay_ms_ / 4 + 1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(wait));
+}
+
+bool AdaptiveThrottle::record_response(const HttpResponse& resp) {
+    if (resp.ok()) {
+        consecutive_failures_ = 0;
+        ++consecutive_ok_;
+        if (resp.ratelimit_remaining >= 0 && resp.ratelimit_remaining <= 2 && max_delay_ms_ > 0) {
+            int boost = (resp.ratelimit_reset_sec > 0 && resp.ratelimit_reset_sec <= 10)
+                            ? resp.ratelimit_reset_sec * 1000
+                            : std::max(current_delay_ms_ * 2, 1500);
+            current_delay_ms_ = std::min(max_delay_ms_, boost);
+        } else if (consecutive_ok_ >= 3 && current_delay_ms_ > base_delay_ms_) {
+            current_delay_ms_ = std::max(base_delay_ms_, (current_delay_ms_ * 85) / 100);
+            consecutive_ok_ = 0;
+        }
+        return false;
+    }
+
+    bool rate_limited =
+        resp.status_code == 429 ||
+        resp.status_code == 503 ||
+        resp.status_code == 504 ||
+        (resp.status_code == 422 && resp.body.find("Timeout") != std::string::npos);
+
+    if (rate_limited) {
+        consecutive_ok_ = 0;
+        ++consecutive_failures_;
+        if (max_delay_ms_ > 0) {
+            int doubled = std::max(current_delay_ms_ * 2, 1500);
+            current_delay_ms_ = std::min(max_delay_ms_, doubled);
+        }
+    }
+    return rate_limited;
+}
+
+void AdaptiveThrottle::wait_backoff(const HttpResponse& resp) const {
+    if (max_delay_ms_ <= 0) return;
+    int wait_ms = current_delay_ms_;
+    if (resp.retry_after_sec > 0) {
+        wait_ms = std::max(wait_ms, std::min(resp.retry_after_sec, 15) * 1000);
+    }
+    wait_ms = std::min(15000, wait_ms + jitter_ms(500));
+    if (wait_ms > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+    }
 }
 
 WinHttpClient::WinHttpClient(std::string user_agent, int timeout_ms, int max_retries)
@@ -226,7 +299,7 @@ HttpResponse WinHttpClient::request_once(
         resp.status_code = static_cast<int>(status);
     }
 
-    if (resp.status_code == 429) {
+    if (resp.status_code == 429 || resp.status_code == 503) {
         wchar_t retry_buf[32]{};
         DWORD retry_size = sizeof(retry_buf);
         if (WinHttpQueryHeaders(
@@ -237,8 +310,26 @@ HttpResponse WinHttpClient::request_once(
                 &retry_size,
                 WINHTTP_NO_HEADER_INDEX)) {
             retry_after_sec = static_cast<int>(_wtoi(retry_buf));
+            resp.retry_after_sec = retry_after_sec;
         }
     }
+
+    auto query_custom_int = [&](const wchar_t* header_name) -> int {
+        wchar_t buf[32]{};
+        DWORD sz = sizeof(buf);
+        if (WinHttpQueryHeaders(
+                request.h,
+                WINHTTP_QUERY_CUSTOM,
+                header_name,
+                buf,
+                &sz,
+                WINHTTP_NO_HEADER_INDEX)) {
+            return static_cast<int>(_wtoi(buf));
+        }
+        return -1;
+    };
+    resp.ratelimit_remaining = query_custom_int(L"X-RateLimit-Remaining");
+    resp.ratelimit_reset_sec = query_custom_int(L"X-RateLimit-Reset");
 
     DWORD available = 0;
     while (WinHttpQueryDataAvailable(request.h, &available) && available > 0) {
@@ -262,14 +353,17 @@ HttpResponse WinHttpClient::get(
     for (int attempt = 0; attempt <= max_retries_; ++attempt) {
         int retry_after = 0;
         resp = request_once("GET", url, "", headers, retry_after);
+        if (is_permanent_rate_limit(resp)) {
+            break;
+        }
         bool transient = !resp.error.empty() || resp.status_code == 429 ||
                          (resp.status_code >= 500 && resp.status_code < 600);
         if (!transient || attempt == max_retries_) {
             break;
         }
-        int delay_ms = (retry_after > 0 && retry_after <= 15)
+        int delay_ms = (retry_after > 0 && retry_after <= 20)
                            ? retry_after * 1000
-                           : (800 * (1 << attempt));
+                           : (1000 * (1 << attempt) + jitter_ms(400));
         std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
     }
     return resp;

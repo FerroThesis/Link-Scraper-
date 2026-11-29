@@ -10,8 +10,35 @@ struct HttpResponse {
     int status_code = 0;
     std::string body;
     std::string error;
+    int retry_after_sec = 0;
+    int ratelimit_remaining = -1;
+    int ratelimit_reset_sec = -1;
 
     bool ok() const { return error.empty() && status_code >= 200 && status_code < 300; }
+};
+
+class AdaptiveThrottle {
+public:
+    explicit AdaptiveThrottle(int base_delay_ms = 500, int max_delay_ms = 12000);
+
+    // Sleeps for the current adaptive pace before issuing a request.
+    void before_request() const;
+
+    // Updates pacing from an HTTP response; returns true if the request hit a rate limit/timeout.
+    bool record_response(const HttpResponse& resp);
+
+    // Sleeps with jittered backoff before retrying a rate-limited/timed-out request.
+    void wait_backoff(const HttpResponse& resp) const;
+
+    int current_delay_ms() const { return current_delay_ms_; }
+    int consecutive_failures() const { return consecutive_failures_; }
+
+private:
+    int base_delay_ms_;
+    int max_delay_ms_;
+    int current_delay_ms_;
+    int consecutive_ok_ = 0;
+    int consecutive_failures_ = 0;
 };
 
 class IHttpClient {

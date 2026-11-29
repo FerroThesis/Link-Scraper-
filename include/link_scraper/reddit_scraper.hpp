@@ -23,6 +23,7 @@ struct ScrapeOptions {
     int max_pages = 20;                   // Max comment pages (100 comments/page) to scan per subreddit
     int max_results = 25;                 // Max final group links to return
     bool include_posts = false;           // Also paginate posts in subreddit-only archive scans
+    bool include_directories = false;     // Also query TelegramGroups/Telegram/TelegramChannels in global search
     bool verify_groups = true;            // Verify via t.me preview page that target is a Group
     bool include_unverified = false;      // When verify_groups=true, keep Unknown targets if true
     int request_delay_ms = 500;           // Polite delay between API requests
