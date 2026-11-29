@@ -7,8 +7,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <csignal>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -49,7 +51,8 @@ void print_usage(const char* prog) {
               << "      --global, --all         Scan all of Reddit without a keyword filter\n"
               << "      --auto                  Autonomous mode: continuously discover subreddits & hunt links\n"
               << "      --watch                 Keep repeating search cycles continuously (until Ctrl+C or --cycles)\n"
-              << "      --keywords-file <path>  File with one keyword/name per line to search automatically\n"
+              << "      --keywords <csv>        Comma-separated keywords/names to search automatically\n"
+              << "      --keywords-file <path>  File with one keyword/name per line (auto-loaded if keywords.txt exists)\n"
               << "      --subreddits-file <p>   File with one subreddit per line to scan automatically\n"
               << "      --cycles <n>            Number of cycles in --auto/--watch mode (0 = unlimited)\n"
               << "      --interval <sec>        Seconds to pause between cycles (default: 15)\n"
@@ -174,6 +177,16 @@ int main(int argc, char** argv) {
                 auto_mode = true;
             } else if (arg == "--watch") {
                 watch_mode = true;
+            } else if (arg == "--keywords") {
+                std::stringstream ss(need_val(arg));
+                std::string item;
+                while (std::getline(ss, item, ',')) {
+                    std::size_t s = 0;
+                    while (s < item.size() && std::isspace(static_cast<unsigned char>(item[s]))) ++s;
+                    std::size_t e = item.size();
+                    while (e > s && std::isspace(static_cast<unsigned char>(item[e - 1]))) --e;
+                    if (e > s) auto_opts.keywords.push_back(item.substr(s, e - s));
+                }
             } else if (arg == "--keywords-file") {
                 auto_opts.keywords_file = need_val(arg);
             } else if (arg == "--subreddits-file") {
@@ -247,8 +260,14 @@ int main(int argc, char** argv) {
     }
 
     bool use_auto_runner = auto_mode || watch_mode ||
+                           !auto_opts.keywords.empty() ||
                            !auto_opts.keywords_file.empty() ||
                            !auto_opts.subreddits_file.empty();
+
+    if (auto_mode && auto_opts.keywords_file.empty() &&
+        std::filesystem::exists("keywords.txt")) {
+        auto_opts.keywords_file = "keywords.txt";
+    }
 
     if (options.query.empty() && options.subreddits.empty() &&
         input_file.empty() && !global_scan && !use_auto_runner) {

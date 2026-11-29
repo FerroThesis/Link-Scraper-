@@ -38,8 +38,8 @@ All matched group links are automatically **appended** to `output.txt` across ru
 # comments + pivots into hot subreddits, appending every verified group to output.txt until Ctrl+C
 .\build\link_scraper.exe --auto -v
 
-# Batch scan a list of keywords/names from a file (one per line) and keep watching
-.\build\link_scraper.exe --keywords-file names.txt --watch -v
+# Batch scan a list of keywords/names from keywords.txt (one per line) and keep watching
+.\build\link_scraper.exe --keywords-file keywords.txt --watch -v
 
 # Keyword search: automatically discovers matching subreddits (e.g. r/Anna_Shumatepics, r/annashumateeeee)
 # and scans all comments inside those subreddits

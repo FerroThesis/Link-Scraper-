@@ -1,0 +1,9 @@
+# Keywords / names to search automatically (one per line).
+# Lines starting with # are ignored.
+sadie mckenna
+sadiemckenna
+annashumate
+anna shumate
+evacudmore
+eva cudmore
+kyla dodds
