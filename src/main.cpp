@@ -6,9 +6,11 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -28,7 +30,8 @@ void print_usage(const char* prog) {
               << "  -q, --query <keyword>       Keyword or group name to search for\n"
               << "  -r, --subreddit <name>      Restrict search to a subreddit (repeatable; omit to scan all of Reddit)\n"
               << "      --global, --all         Scan all of Reddit without a keyword filter\n"
-              << "  -o, --output <path>         Output file path (default: output.txt; supports .txt, .csv, .json)\n"
+              << "  -o, --output <path>         Output file path (default: output.txt; appends new results)\n"
+              << "      --overwrite             Overwrite output file instead of appending\n"
               << "  -s, --sort <mode>           Sort: relevance, top, new, comments (default: relevance)\n"
               << "  -t, --time <window>         Time filter: hour, day, week, month, year, all (default: all)\n"
               << "  -p, --max-posts <n>         Max Reddit threads to crawl comments from (default: 20)\n"
@@ -138,33 +141,108 @@ link_scraper::JsonValue build_json_report(const link_scraper::ScrapeReport& repo
     return JsonValue(std::move(root));
 }
 
-void write_results_file(const std::string& path, const link_scraper::ScrapeReport& report) {
-    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+int write_results_file(
+    const std::string& path,
+    const link_scraper::ScrapeReport& report,
+    bool overwrite) {
+    namespace fs = std::filesystem;
+    bool file_has_content = !overwrite && fs::exists(path) && fs::file_size(path) > 0;
+
+    if (ends_with_ci(path, ".json")) {
+        link_scraper::JsonValue new_root = build_json_report(report);
+        if (file_has_content) {
+            try {
+                std::string existing_raw = read_file_to_string(path);
+                link_scraper::JsonValue old_root = link_scraper::JsonValue::parse(existing_raw);
+                const auto& old_results = old_root.get("results").as_array();
+                link_scraper::JsonArray merged = old_results;
+                std::set<std::string> seen_urls;
+                for (const auto& item : old_results) {
+                    const std::string& u = item.get("telegram_url").as_string();
+                    if (!u.empty()) seen_urls.insert(u);
+                }
+                int added = 0;
+                for (const auto& item : new_root.get("results").as_array()) {
+                    const std::string& u = item.get("telegram_url").as_string();
+                    if (!u.empty() && seen_urls.insert(u).second) {
+                        merged.push_back(item);
+                        ++added;
+                    }
+                }
+                link_scraper::JsonObject obj = new_root.as_object();
+                obj.insert_or_assign("results", link_scraper::JsonValue(std::move(merged)));
+                std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+                if (!ofs) throw std::runtime_error("Failed to open output file for writing: " + path);
+                ofs << link_scraper::JsonValue(std::move(obj)).dump(2) << '\n';
+                return added;
+            } catch (const link_scraper::JsonParseError&) {
+                // Fall back to fresh write if existing file is invalid JSON
+            }
+        }
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        if (!ofs) throw std::runtime_error("Failed to open output file for writing: " + path);
+        ofs << new_root.dump(2) << '\n';
+        return static_cast<int>(report.results.size());
+    }
+
+    bool is_csv = ends_with_ci(path, ".csv");
+    std::set<std::string> existing_links;
+    bool needs_leading_newline = false;
+    if (file_has_content) {
+        std::string existing = read_file_to_string(path);
+        needs_leading_newline = !existing.empty() && existing.back() != '\n';
+        std::istringstream iss(existing);
+        std::string line;
+        while (std::getline(iss, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            std::string first_col;
+            if (is_csv) {
+                auto comma = line.find(',');
+                first_col = (comma == std::string::npos) ? line : line.substr(0, comma);
+                if (first_col.size() >= 2 && first_col.front() == '"' && first_col.back() == '"') {
+                    first_col = first_col.substr(1, first_col.size() - 2);
+                }
+            } else {
+                auto sep = line.find(" | ");
+                first_col = (sep == std::string::npos) ? line : line.substr(0, sep);
+            }
+            if (!first_col.empty() && first_col != "link") {
+                existing_links.insert(first_col);
+            }
+        }
+    }
+
+    std::ofstream ofs(
+        path,
+        std::ios::binary | (file_has_content ? std::ios::app : std::ios::trunc));
     if (!ofs) {
         throw std::runtime_error("Failed to open output file for writing: " + path);
     }
 
-    if (ends_with_ci(path, ".json")) {
-        ofs << build_json_report(report).dump(2) << '\n';
-        return;
+    if (!file_has_content) {
+        ofs << (is_csv ? "link,members,members_online\n" : "link | members | members online\n");
+    } else if (needs_leading_newline && !report.results.empty()) {
+        ofs << '\n';
     }
 
-    if (ends_with_ci(path, ".csv")) {
-        ofs << "link,members,members_online\n";
-        for (const auto& r : report.results) {
+    int added = 0;
+    for (const auto& r : report.results) {
+        if (!existing_links.insert(r.telegram_url).second) {
+            continue;
+        }
+        ++added;
+        if (is_csv) {
             ofs << csv_escape(r.telegram_url) << ','
                 << format_count(r.members) << ','
                 << format_count(r.members_online) << '\n';
+        } else {
+            ofs << r.telegram_url
+                << " | " << format_count(r.members)
+                << " | " << format_count(r.members_online) << '\n';
         }
-        return;
     }
-
-    ofs << "link | members | members online\n";
-    for (const auto& r : report.results) {
-        ofs << r.telegram_url
-            << " | " << format_count(r.members)
-            << " | " << format_count(r.members_online) << '\n';
-    }
+    return added;
 }
 
 void print_json_report(const link_scraper::ScrapeReport& report) {
@@ -184,6 +262,7 @@ int main(int argc, char** argv) {
     if (const char* tok = std::getenv("REDDIT_BEARER_TOKEN")) options.reddit_bearer_token = tok;
     std::string input_file;
     std::string output_file = "output.txt";
+    bool overwrite_output = false;
     bool json_output = false;
     bool verbose = false;
     bool show_progress = true;
@@ -209,6 +288,8 @@ int main(int argc, char** argv) {
                 options.subreddits.push_back(need_val(arg));
             } else if (arg == "-o" || arg == "--output") {
                 output_file = need_val(arg);
+            } else if (arg == "--overwrite") {
+                overwrite_output = true;
             } else if (arg == "-s" || arg == "--sort") {
                 options.sort = need_val(arg);
             } else if (arg == "-t" || arg == "--time") {
@@ -303,6 +384,7 @@ int main(int argc, char** argv) {
     link_scraper::RedditScraper scraper(http);
     link_scraper::ScrapeReport report;
 
+    int appended_count = 0;
     try {
         if (!input_file.empty()) {
             std::string raw = read_file_to_string(input_file);
@@ -311,7 +393,7 @@ int main(int argc, char** argv) {
         } else {
             report = scraper.search(options);
         }
-        write_results_file(output_file, report);
+        appended_count = write_results_file(output_file, report, overwrite_output);
     } catch (const std::exception& ex) {
         if (progress_active && last_progress_len > 0) {
             std::cerr << '\n';
@@ -339,7 +421,8 @@ int main(int argc, char** argv) {
               << "Candidates: " << report.raw_candidates_found
               << " | Filtered non-groups: " << report.filtered_non_group
               << " | Group links returned: " << report.results.size() << "\n";
-    std::cout << "Output file: " << output_file << "\n\n";
+    std::cout << "Output file: " << output_file
+              << " (" << (overwrite_output ? "wrote " : "added ") << appended_count << " new)\n\n";
 
     if (report.results.empty()) {
         std::cout << "No matching Telegram group links found.\n";

@@ -51,6 +51,9 @@ jobs:
           echo "$OUT" | grep -q "https://t.me/+CppGroupInvite99"
           grep -q "link | members | members online" ci_results.txt
           grep -q "https://t.me/+CppGroupInvite99" ci_results.txt
+          # Running again should keep existing rows without duplicating header or link
+          "$BIN" --input-file tests/sample_reddit_thread.json -q "C++" --no-verify -o ci_results.txt > /dev/null
+          test "$(grep -c 'https://t.me/+CppGroupInvite99' ci_results.txt)" -eq 1
           rm -f ci_results.txt
           if echo "$OUT" | grep -q "t.me/s/cpp_channel"; then
             echo "ERROR: Channel preview URL leaked into group output"

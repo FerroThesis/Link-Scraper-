@@ -31,7 +31,7 @@ ctest --test-dir build --output-on-failure
 
 By default (`--source auto`), `link_scraper` uses **Arctic Shift** (`arctic-shift.photon-reddit.com`) exclusively without requiring any Reddit API keys. If `REDDIT_CLIENT_ID` and `REDDIT_CLIENT_SECRET` are set, it uses `oauth.reddit.com`.
 
-All matched group links are automatically saved to `output.txt` (or a custom path via `-o`, supporting `.txt`, `.csv`, or `.json`) with `link`, `members`, and `members online`.
+All matched group links are automatically **appended** to `output.txt` across runs (deduplicating already-saved links; pass `--overwrite` to reset it, or `-o` for a custom `.txt`, `.csv`, or `.json` path) with `link`, `members`, and `members online`.
 
 ```powershell
 # Keyword search: automatically discovers matching subreddits (e.g. r/Anna_Shumatepics, r/annashumateeeee)
