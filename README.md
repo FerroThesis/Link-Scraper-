@@ -34,6 +34,13 @@ By default (`--source auto`), `link_scraper` uses **Arctic Shift** (`arctic-shif
 All matched group links are automatically **appended** to `output.txt` across runs (deduplicating already-saved links; pass `--overwrite` to reset it, or `-o` for a custom `.txt`, `.csv`, or `.json` path) with `link`, `members`, and `members online`.
 
 ```powershell
+# Autonomous continuous hunting mode: discovers Telegram-active subreddits + sweeps global Reddit
+# comments + pivots into hot subreddits, appending every verified group to output.txt until Ctrl+C
+.\build\link_scraper.exe --auto -v
+
+# Batch scan a list of keywords/names from a file (one per line) and keep watching
+.\build\link_scraper.exe --keywords-file names.txt --watch -v
+
 # Keyword search: automatically discovers matching subreddits (e.g. r/Anna_Shumatepics, r/annashumateeeee)
 # and scans all comments inside those subreddits
 .\build\link_scraper.exe "anna shumate" -v

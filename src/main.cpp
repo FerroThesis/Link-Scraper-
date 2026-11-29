@@ -1,16 +1,17 @@
+#include "link_scraper/auto_runner.hpp"
 #include "link_scraper/http_client.hpp"
 #include "link_scraper/json.hpp"
+#include "link_scraper/output_writer.hpp"
 #include "link_scraper/reddit_scraper.hpp"
 #include "link_scraper/telegram_classifier.hpp"
 
 #include <algorithm>
-#include <cctype>
+#include <atomic>
+#include <csignal>
 #include <cstdlib>
-#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -22,14 +23,38 @@
 
 namespace {
 
+std::atomic<bool> g_stop_requested{false};
+
+void signal_handler(int) {
+    g_stop_requested.store(true);
+}
+
+#ifdef _WIN32
+BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT) {
+        g_stop_requested.store(true);
+        return TRUE;
+    }
+    return FALSE;
+}
+#endif
+
 void print_usage(const char* prog) {
     std::cout << "Usage: " << prog << " [options] [keyword]\n\n"
               << "Search Reddit posts and comments for Telegram group links (including obfuscated links).\n"
-              << "Provide a keyword, one or more -r <subreddit> flags, or --input-file.\n\n"
+              << "Provide a keyword, -r <subreddit>, --auto, --keywords-file, or --input-file.\n\n"
               << "Options:\n"
               << "  -q, --query <keyword>       Keyword or group name to search for\n"
               << "  -r, --subreddit <name>      Restrict search to a subreddit (repeatable; omit to scan all of Reddit)\n"
               << "      --global, --all         Scan all of Reddit without a keyword filter\n"
+              << "      --auto                  Autonomous mode: continuously discover subreddits & hunt links\n"
+              << "      --watch                 Keep repeating search cycles continuously (until Ctrl+C or --cycles)\n"
+              << "      --keywords-file <path>  File with one keyword/name per line to search automatically\n"
+              << "      --subreddits-file <p>   File with one subreddit per line to scan automatically\n"
+              << "      --cycles <n>            Number of cycles in --auto/--watch mode (0 = unlimited)\n"
+              << "      --interval <sec>        Seconds to pause between cycles (default: 15)\n"
+              << "      --state-file <path>     State file for cursors & cache (default: scraper_state.json)\n"
+              << "      --no-state              Disable loading/saving scraper_state.json\n"
               << "  -o, --output <path>         Output file path (default: output.txt; appends new results)\n"
               << "      --overwrite             Overwrite output file instead of appending\n"
               << "  -s, --sort <mode>           Sort: relevance, top, new, comments (default: relevance)\n"
@@ -68,185 +93,33 @@ std::string format_count(int value) {
     return value >= 0 ? std::to_string(value) : "N/A";
 }
 
-std::string to_lower_ascii(std::string_view s) {
-    std::string out(s);
-    for (char& c : out) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+void print_result_item(
+    std::size_t index,
+    const link_scraper::GroupLinkResult& r,
+    bool verbose) {
+    std::cout << index << ". " << r.telegram_url
+              << " | members: " << format_count(r.members)
+              << " | members online: " << format_count(r.members_online);
+    if (!r.group_title.empty()) {
+        std::cout << "  [" << r.group_title << "]";
     }
-    return out;
-}
+    std::cout << "\n";
 
-bool ends_with_ci(std::string_view s, std::string_view suffix) {
-    if (s.size() < suffix.size()) return false;
-    return to_lower_ascii(s.substr(s.size() - suffix.size())) == to_lower_ascii(suffix);
-}
-
-std::string csv_escape(std::string_view field) {
-    bool need_quotes = field.find_first_of(",\"\r\n") != std::string_view::npos;
-    if (!need_quotes) return std::string(field);
-    std::string out = "\"";
-    for (char c : field) {
-        if (c == '"') out.push_back('"');
-        out.push_back(c);
-    }
-    out.push_back('"');
-    return out;
-}
-
-link_scraper::JsonValue build_json_report(const link_scraper::ScrapeReport& report) {
-    using namespace link_scraper;
-    JsonArray results_arr;
-    for (const auto& r : report.results) {
-        JsonObject item;
-        item.emplace("telegram_url", JsonValue(r.telegram_url));
-        item.emplace("members", r.members >= 0 ? JsonValue(r.members) : JsonValue(nullptr));
-        item.emplace("members_online", r.members_online >= 0 ? JsonValue(r.members_online) : JsonValue(nullptr));
-        item.emplace("entity_type", JsonValue(to_string(r.entity_type)));
-        item.emplace("group_title", JsonValue(r.group_title));
-        item.emplace("group_extra", JsonValue(r.group_extra));
-        item.emplace("group_description", JsonValue(r.group_description));
-        item.emplace("raw_match", JsonValue(r.raw_match));
-        item.emplace("deobfuscation_method", JsonValue(r.deobfuscation_method));
-        item.emplace("reddit_source_type", JsonValue(r.reddit_source_type));
-        item.emplace("reddit_subreddit", JsonValue(r.reddit_subreddit));
-        item.emplace("reddit_post_title", JsonValue(r.reddit_post_title));
-        item.emplace("reddit_permalink", JsonValue(r.reddit_permalink));
-        item.emplace("reddit_author", JsonValue(r.reddit_author));
-        item.emplace("reddit_score", JsonValue(r.reddit_score));
-        item.emplace("matched_snippet", JsonValue(r.matched_snippet));
-        item.emplace("relevance_score", JsonValue(r.relevance_score));
-        results_arr.emplace_back(std::move(item));
-    }
-
-    JsonArray warn_arr;
-    for (const auto& w : report.warnings) {
-        warn_arr.emplace_back(w);
-    }
-
-    JsonArray disc_arr;
-    for (const auto& s : report.discovered_subreddits) {
-        disc_arr.emplace_back(s);
-    }
-
-    JsonObject root;
-    root.emplace("query", JsonValue(report.query));
-    root.emplace("posts_scanned", JsonValue(report.posts_scanned));
-    root.emplace("comments_scanned", JsonValue(report.comments_scanned));
-    root.emplace("raw_candidates_found", JsonValue(report.raw_candidates_found));
-    root.emplace("filtered_non_group", JsonValue(report.filtered_non_group));
-    root.emplace("discovered_subreddits", JsonValue(std::move(disc_arr)));
-    root.emplace("results", JsonValue(std::move(results_arr)));
-    root.emplace("warnings", JsonValue(std::move(warn_arr)));
-
-    return JsonValue(std::move(root));
-}
-
-int write_results_file(
-    const std::string& path,
-    const link_scraper::ScrapeReport& report,
-    bool overwrite) {
-    namespace fs = std::filesystem;
-    bool file_has_content = !overwrite && fs::exists(path) && fs::file_size(path) > 0;
-
-    if (ends_with_ci(path, ".json")) {
-        link_scraper::JsonValue new_root = build_json_report(report);
-        if (file_has_content) {
-            try {
-                std::string existing_raw = read_file_to_string(path);
-                link_scraper::JsonValue old_root = link_scraper::JsonValue::parse(existing_raw);
-                const auto& old_results = old_root.get("results").as_array();
-                link_scraper::JsonArray merged = old_results;
-                std::set<std::string> seen_urls;
-                for (const auto& item : old_results) {
-                    const std::string& u = item.get("telegram_url").as_string();
-                    if (!u.empty()) seen_urls.insert(u);
-                }
-                int added = 0;
-                for (const auto& item : new_root.get("results").as_array()) {
-                    const std::string& u = item.get("telegram_url").as_string();
-                    if (!u.empty() && seen_urls.insert(u).second) {
-                        merged.push_back(item);
-                        ++added;
-                    }
-                }
-                link_scraper::JsonObject obj = new_root.as_object();
-                obj.insert_or_assign("results", link_scraper::JsonValue(std::move(merged)));
-                std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-                if (!ofs) throw std::runtime_error("Failed to open output file for writing: " + path);
-                ofs << link_scraper::JsonValue(std::move(obj)).dump(2) << '\n';
-                return added;
-            } catch (const link_scraper::JsonParseError&) {
-                // Fall back to fresh write if existing file is invalid JSON
-            }
+    if (verbose) {
+        std::cout << "   Type: " << link_scraper::to_string(r.entity_type)
+                  << " | Method: " << r.deobfuscation_method
+                  << " | Raw: " << r.raw_match << "\n";
+        if (!r.reddit_subreddit.empty() || !r.reddit_post_title.empty()) {
+            std::cout << "   Reddit (" << r.reddit_source_type << "): r/"
+                      << r.reddit_subreddit << " - " << r.reddit_post_title << "\n";
         }
-        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-        if (!ofs) throw std::runtime_error("Failed to open output file for writing: " + path);
-        ofs << new_root.dump(2) << '\n';
-        return static_cast<int>(report.results.size());
-    }
-
-    bool is_csv = ends_with_ci(path, ".csv");
-    std::set<std::string> existing_links;
-    bool needs_leading_newline = false;
-    if (file_has_content) {
-        std::string existing = read_file_to_string(path);
-        needs_leading_newline = !existing.empty() && existing.back() != '\n';
-        std::istringstream iss(existing);
-        std::string line;
-        while (std::getline(iss, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.empty()) continue;
-            std::string first_col;
-            if (is_csv) {
-                auto comma = line.find(',');
-                first_col = (comma == std::string::npos) ? line : line.substr(0, comma);
-                if (first_col.size() >= 2 && first_col.front() == '"' && first_col.back() == '"') {
-                    first_col = first_col.substr(1, first_col.size() - 2);
-                }
-            } else {
-                auto sep = line.find(" | ");
-                first_col = (sep == std::string::npos) ? line : line.substr(0, sep);
-            }
-            if (!first_col.empty() && first_col != "link") {
-                existing_links.insert(first_col);
-            }
+        if (!r.reddit_permalink.empty()) {
+            std::cout << "   Source: " << r.reddit_permalink << "\n";
+        }
+        if (!r.matched_snippet.empty()) {
+            std::cout << "   Snippet: " << r.matched_snippet << "\n";
         }
     }
-
-    std::ofstream ofs(
-        path,
-        std::ios::binary | (file_has_content ? std::ios::app : std::ios::trunc));
-    if (!ofs) {
-        throw std::runtime_error("Failed to open output file for writing: " + path);
-    }
-
-    if (!file_has_content) {
-        ofs << (is_csv ? "link,members,members_online\n" : "link | members | members online\n");
-    } else if (needs_leading_newline && !report.results.empty()) {
-        ofs << '\n';
-    }
-
-    int added = 0;
-    for (const auto& r : report.results) {
-        if (!existing_links.insert(r.telegram_url).second) {
-            continue;
-        }
-        ++added;
-        if (is_csv) {
-            ofs << csv_escape(r.telegram_url) << ','
-                << format_count(r.members) << ','
-                << format_count(r.members_online) << '\n';
-        } else {
-            ofs << r.telegram_url
-                << " | " << format_count(r.members)
-                << " | " << format_count(r.members_online) << '\n';
-        }
-    }
-    return added;
-}
-
-void print_json_report(const link_scraper::ScrapeReport& report) {
-    std::cout << build_json_report(report).dump(2) << '\n';
 }
 
 }  // namespace
@@ -254,12 +127,16 @@ void print_json_report(const link_scraper::ScrapeReport& report) {
 int main(int argc, char** argv) {
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
 #endif
+    std::signal(SIGINT, signal_handler);
 
     link_scraper::ScrapeOptions options;
     if (const char* cid = std::getenv("REDDIT_CLIENT_ID")) options.reddit_client_id = cid;
     if (const char* csec = std::getenv("REDDIT_CLIENT_SECRET")) options.reddit_client_secret = csec;
     if (const char* tok = std::getenv("REDDIT_BEARER_TOKEN")) options.reddit_bearer_token = tok;
+
+    link_scraper::AutoOptions auto_opts;
     std::string input_file;
     std::string output_file = "output.txt";
     bool overwrite_output = false;
@@ -267,6 +144,9 @@ int main(int argc, char** argv) {
     bool verbose = false;
     bool show_progress = true;
     bool global_scan = false;
+    bool auto_mode = false;
+    bool watch_mode = false;
+    int cycles_override = -1;
     std::vector<std::string> positional;
 
     for (int i = 1; i < argc; ++i) {
@@ -290,6 +170,22 @@ int main(int argc, char** argv) {
                 output_file = need_val(arg);
             } else if (arg == "--overwrite") {
                 overwrite_output = true;
+            } else if (arg == "--auto") {
+                auto_mode = true;
+            } else if (arg == "--watch") {
+                watch_mode = true;
+            } else if (arg == "--keywords-file") {
+                auto_opts.keywords_file = need_val(arg);
+            } else if (arg == "--subreddits-file") {
+                auto_opts.subreddits_file = need_val(arg);
+            } else if (arg == "--cycles") {
+                cycles_override = std::stoi(need_val(arg));
+            } else if (arg == "--interval") {
+                auto_opts.interval_sec = std::stoi(need_val(arg));
+            } else if (arg == "--state-file") {
+                auto_opts.state_file = need_val(arg);
+            } else if (arg == "--no-state") {
+                auto_opts.use_state = false;
             } else if (arg == "-s" || arg == "--sort") {
                 options.sort = need_val(arg);
             } else if (arg == "-t" || arg == "--time") {
@@ -350,7 +246,12 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (options.query.empty() && options.subreddits.empty() && input_file.empty() && !global_scan) {
+    bool use_auto_runner = auto_mode || watch_mode ||
+                           !auto_opts.keywords_file.empty() ||
+                           !auto_opts.subreddits_file.empty();
+
+    if (options.query.empty() && options.subreddits.empty() &&
+        input_file.empty() && !global_scan && !use_auto_runner) {
         print_usage(argv[0]);
         return 1;
     }
@@ -376,15 +277,101 @@ int main(int argc, char** argv) {
             std::cerr << '\r' << s << std::flush;
             if (pct >= 100) {
                 std::cerr << '\n' << std::flush;
+                last_progress_len = 0;
             }
         };
     }
 
+    options.stop_flag = &g_stop_requested;
     link_scraper::WinHttpClient http;
+
+    if (use_auto_runner && input_file.empty()) {
+        auto_opts.base_options = options;
+        if (!options.query.empty()) {
+            auto_opts.keywords.push_back(options.query);
+            auto_opts.base_options.query.clear();
+        }
+        auto_opts.subreddits = options.subreddits;
+        auto_opts.base_options.subreddits.clear();
+        auto_opts.output_file = output_file;
+        auto_opts.overwrite_output = overwrite_output;
+        auto_opts.autonomous_discovery = auto_mode ||
+                                         (auto_opts.keywords.empty() &&
+                                          auto_opts.subreddits.empty() &&
+                                          auto_opts.keywords_file.empty() &&
+                                          auto_opts.subreddits_file.empty());
+        auto_opts.stop_flag = &g_stop_requested;
+        if (cycles_override >= 0) {
+            auto_opts.cycles = cycles_override;
+        } else {
+            auto_opts.cycles = (auto_mode || watch_mode) ? 0 : 1;
+        }
+
+        if (!json_output) {
+            std::cout << "Auto-scraper started"
+                      << (auto_opts.cycles == 0 ? " (continuous mode; press Ctrl+C to stop)" : "")
+                      << " | Output: " << output_file << "\n\n";
+        }
+
+        link_scraper::AutoRunner runner(http);
+        std::size_t running_idx = 0;
+        link_scraper::AutoSummary summary;
+        try {
+            summary = runner.run(auto_opts, [&](
+                int cycle,
+                std::string_view target_label,
+                const link_scraper::ScrapeReport& rep,
+                int newly_saved) {
+                if (json_output) return;
+                if (progress_active && last_progress_len > 0) {
+                    std::cerr << '\n';
+                    last_progress_len = 0;
+                }
+                std::cout << "[Cycle " << cycle << " | " << target_label << "] "
+                          << "comments: " << rep.comments_scanned
+                          << ", posts: " << rep.posts_scanned
+                          << ", groups: " << rep.results.size()
+                          << " (saved +" << newly_saved << " new to " << output_file << ")\n";
+                for (const auto& r : rep.results) {
+                    ++running_idx;
+                    print_result_item(running_idx, r, verbose);
+                }
+                if (verbose && !rep.warnings.empty()) {
+                    for (const auto& w : rep.warnings) {
+                        std::cout << "   [warn] " << w << "\n";
+                    }
+                }
+                std::cout << std::flush;
+            });
+        } catch (const std::exception& ex) {
+            if (progress_active && last_progress_len > 0) std::cerr << '\n';
+            std::cerr << "Error: " << ex.what() << "\n";
+            return 1;
+        }
+
+        if (json_output) {
+            link_scraper::ScrapeReport combined;
+            combined.query = options.query;
+            combined.posts_scanned = summary.total_posts_scanned;
+            combined.comments_scanned = summary.total_comments_scanned;
+            combined.results = std::move(summary.new_results);
+            combined.warnings = std::move(summary.warnings);
+            std::cout << link_scraper::build_json_report(combined).dump(2) << '\n';
+            return 0;
+        }
+
+        std::cout << "\nFinished " << summary.cycles_completed << " cycle(s), "
+                  << summary.targets_scanned << " target(s), "
+                  << summary.total_comments_scanned << " comment(s), "
+                  << summary.total_new_links_saved << " new group link(s) saved to "
+                  << output_file << ".\n";
+        return 0;
+    }
+
     link_scraper::RedditScraper scraper(http);
     link_scraper::ScrapeReport report;
-
     int appended_count = 0;
+
     try {
         if (!input_file.empty()) {
             std::string raw = read_file_to_string(input_file);
@@ -393,7 +380,7 @@ int main(int argc, char** argv) {
         } else {
             report = scraper.search(options);
         }
-        appended_count = write_results_file(output_file, report, overwrite_output);
+        appended_count = link_scraper::write_results_file(output_file, report, overwrite_output);
     } catch (const std::exception& ex) {
         if (progress_active && last_progress_len > 0) {
             std::cerr << '\n';
@@ -403,7 +390,7 @@ int main(int argc, char** argv) {
     }
 
     if (json_output) {
-        print_json_report(report);
+        std::cout << link_scraper::build_json_report(report).dump(2) << '\n';
         return 0;
     }
 
@@ -428,30 +415,7 @@ int main(int argc, char** argv) {
         std::cout << "No matching Telegram group links found.\n";
     } else {
         for (std::size_t i = 0; i < report.results.size(); ++i) {
-            const auto& r = report.results[i];
-            std::cout << (i + 1) << ". " << r.telegram_url
-                      << " | members: " << format_count(r.members)
-                      << " | members online: " << format_count(r.members_online);
-            if (!r.group_title.empty()) {
-                std::cout << "  [" << r.group_title << "]";
-            }
-            std::cout << "\n";
-
-            if (verbose) {
-                std::cout << "   Type: " << link_scraper::to_string(r.entity_type)
-                          << " | Method: " << r.deobfuscation_method
-                          << " | Raw: " << r.raw_match << "\n";
-                if (!r.reddit_subreddit.empty() || !r.reddit_post_title.empty()) {
-                    std::cout << "   Reddit (" << r.reddit_source_type << "): r/"
-                              << r.reddit_subreddit << " - " << r.reddit_post_title << "\n";
-                }
-                if (!r.reddit_permalink.empty()) {
-                    std::cout << "   Source: " << r.reddit_permalink << "\n";
-                }
-                if (!r.matched_snippet.empty()) {
-                    std::cout << "   Snippet: " << r.matched_snippet << "\n";
-                }
-            }
+            print_result_item(i + 1, report.results[i], verbose);
         }
     }
 

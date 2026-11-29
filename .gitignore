@@ -9,3 +9,4 @@ out/
 *.exp
 CMakeUserPresets.json
 output.txt
+scraper_state.json

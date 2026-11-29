@@ -456,13 +456,16 @@ ScrapeReport RedditScraper::scan_json(
     report.raw_candidates_found = static_cast<int>(raw_candidates.size());
 
     std::vector<std::string> query_tokens = tokenize_query(options.query);
-    std::unordered_map<std::string, VerificationResult> verify_cache;
+    std::unordered_map<std::string, VerificationResult> local_verify_cache;
+    auto& verify_cache = options.shared_verify_cache ? *options.shared_verify_cache : local_verify_cache;
     std::unordered_map<std::string, GroupLinkResult> best_by_url;
+    std::set<std::string> candidate_sub_set;
     AdaptiveThrottle tg_throttle(options.request_delay_ms > 0 ? std::min(250, options.request_delay_ms) : 0, 8000);
 
     std::size_t total_cands = raw_candidates.size();
     std::size_t cand_idx = 0;
     for (auto& cand : raw_candidates) {
+        if (options.stop_flag && options.stop_flag->load()) break;
         ++cand_idx;
         if (total_cands > 0) {
             int sub_pct = 15 + static_cast<int>((cand_idx * 75) / total_cands);
@@ -472,6 +475,10 @@ ScrapeReport RedditScraper::scan_json(
                                     : ("Filtering candidates (" + std::to_string(cand_idx) +
                                        "/" + std::to_string(total_cands) + ")...");
             emit_progress(sub_pct, stage);
+        }
+
+        if (!cand.reddit_subreddit.empty()) {
+            candidate_sub_set.insert(cand.reddit_subreddit);
         }
 
         const ExtractedLink link = cand.extracted_link;
@@ -552,6 +559,7 @@ ScrapeReport RedditScraper::scan_json(
         report.results.resize(static_cast<std::size_t>(options.max_results));
     }
 
+    report.candidate_subreddits.assign(candidate_sub_set.begin(), candidate_sub_set.end());
     emit_progress(100, "Done.");
     return report;
 }
@@ -860,6 +868,10 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
         auto arctic_get_adaptive = [&](std::string_view url, std::string_view label) -> HttpResponse {
             HttpResponse resp;
             for (int attempt = 0; attempt < 3; ++attempt) {
+                if (options.stop_flag && options.stop_flag->load()) {
+                    arctic_circuit_open = true;
+                    return resp;
+                }
                 arctic_throttle.before_request();
                 resp = http_.get(url);
                 bool rl = arctic_throttle.record_response(resp);
@@ -1152,10 +1164,10 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
             std::string sub_label = is_global_sub ? "all-Reddit" : ("r/" + sub);
 
             auto paginate_fast = [&](bool is_comments, int max_p) {
-                std::int64_t before_ts = 0;
+                std::int64_t before_ts = options.archive_before_ts;
                 std::size_t sub_items = 0;
                 for (int page = 0; page < max_p; ++page) {
-                    if (arctic_circuit_open) break;
+                    if (arctic_circuit_open || (options.stop_flag && options.stop_flag->load())) break;
                     ++done_page_steps;
                     int base_pct = std::max(last_pct, 40);
                     int next_pct = 40 + (done_page_steps * 20) / std::max(1, total_page_steps);
@@ -1173,10 +1185,13 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
                     if (before_ts > 0) {
                         url += "&before=" + std::to_string(before_ts);
                     }
+                    if (options.archive_after_ts > 0) {
+                        url += "&after=" + std::to_string(options.archive_after_ts);
+                    }
 
                     HttpResponse resp = arctic_get_adaptive(url, label);
                     if (!resp.ok()) {
-                        if (arctic_circuit_open) {
+                        if (arctic_circuit_open && !(options.stop_flag && options.stop_flag->load())) {
                             report.warnings.push_back(
                                 "Arctic Shift rate-limited repeatedly; returning results collected so far.");
                         }
@@ -1195,8 +1210,13 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
                             for (const auto& item : arr) {
                                 flat_archive_items.push_back(item);
                                 std::int64_t ts = item.get("created_utc").as_int(0);
-                                if (ts > 0 && (oldest_ts == 0 || ts < oldest_ts)) {
-                                    oldest_ts = ts;
+                                if (ts > 0) {
+                                    if (oldest_ts == 0 || ts < oldest_ts) {
+                                        oldest_ts = ts;
+                                    }
+                                    if (ts > report.newest_created_utc) {
+                                        report.newest_created_utc = ts;
+                                    }
                                 }
                                 if (!is_comments) {
                                     const std::string& pid = item.get("id").as_string();
@@ -1217,6 +1237,12 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
                         }
                     } catch (const JsonParseError&) {
                         break;
+                    }
+
+                    if (is_comments && oldest_ts > 0) {
+                        if (report.next_before_ts == 0 || oldest_ts < report.next_before_ts) {
+                            report.next_before_ts = oldest_ts;
+                        }
                     }
 
                     if (count < 100 || oldest_ts <= 0 || (before_ts > 0 && oldest_ts >= before_ts)) {
@@ -1291,6 +1317,8 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
 
     ScrapeReport final_report = scan_json(
         JsonValue(std::move(root_list)), options, 65, 35, report.discovered_subreddits);
+    final_report.next_before_ts = report.next_before_ts;
+    final_report.newest_created_utc = report.newest_created_utc;
     final_report.warnings.insert(
         final_report.warnings.end(),
         report.warnings.begin(),

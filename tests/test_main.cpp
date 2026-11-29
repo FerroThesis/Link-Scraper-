@@ -1,10 +1,14 @@
+#include "link_scraper/auto_runner.hpp"
 #include "link_scraper/deobfuscator.hpp"
 #include "link_scraper/http_client.hpp"
 #include "link_scraper/json.hpp"
+#include "link_scraper/output_writer.hpp"
 #include "link_scraper/reddit_scraper.hpp"
 #include "link_scraper/telegram_classifier.hpp"
 
 #include <cassert>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -791,6 +795,75 @@ void test_oauth_and_arctic_shift_formats() {
               "Keyword search discovered 2 matching subreddits");
         check(disc_report.results.size() == 2,
               "Scanned comments of discovered subreddits and returned both verified group links");
+    }
+
+    // Autonomous AutoRunner: discovers Telegram subs, pivots from global stream, advances cursor, deduplicates output
+    {
+        namespace fs = std::filesystem;
+        const std::string test_out = "test_auto_out.txt";
+        const std::string test_state = "test_auto_state.json";
+        fs::remove(test_out);
+        fs::remove(test_state);
+
+        MockHttpClient auto_mock;
+        auto_mock.routes["https://arctic-shift.photon-reddit.com/api/subreddits/search?subreddit_prefix=telegram&limit=50"] = HttpResponse{
+            200,
+            R"({"data":[{"display_name":"TelegramAutoSub1","subscribers":1000,"_meta":{"num_comments":50}},{"display_name":"television","subscribers":999999,"_meta":{"num_comments":99999}}]})",
+            ""
+        };
+        auto_mock.routes["https://arctic-shift.photon-reddit.com/api/comments/search?limit=100"] = HttpResponse{
+            200,
+            R"({"data":[{"id":"ag1","created_utc":5000,"subreddit":"HotSubFromGlobal","body":"Join t[.]me/+AutoGlobalGroup1","author":"u1","score":3}]})",
+            ""
+        };
+        auto_mock.routes["https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=TelegramAutoSub1&body=t.me&limit=25"] = HttpResponse{
+            422, R"({"data":null,"error":"Timeout"})", ""
+        };
+        auto_mock.routes["https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=TelegramAutoSub1&limit=100"] = HttpResponse{
+            200,
+            R"({"data":[{"id":"as1","created_utc":4000,"subreddit":"TelegramAutoSub1","body":"https://t.me/+AutoSubGroup2","author":"u2","score":6}]})",
+            ""
+        };
+        auto_mock.routes["https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=HotSubFromGlobal&limit=100"] = HttpResponse{
+            200,
+            R"({"data":[{"id":"hs1","created_utc":3900,"subreddit":"HotSubFromGlobal","body":"Backup: https://t.me/+HotSubGroup3","author":"u3","score":9}]})",
+            ""
+        };
+        auto_mock.routes["https://t.me/+AutoGlobalGroup1"] = HttpResponse{
+            200, R"(<div class="tgme_page_title">Global Group</div><div class="tgme_page_extra">200 members, 10 online</div><a class="tgme_action_button_new">Join Group</a>)", ""
+        };
+        auto_mock.routes["https://t.me/+AutoSubGroup2"] = HttpResponse{
+            200, R"(<div class="tgme_page_title">Sub Group</div><div class="tgme_page_extra">300 members, 15 online</div><a class="tgme_action_button_new">Join Group</a>)", ""
+        };
+        auto_mock.routes["https://t.me/+HotSubGroup3"] = HttpResponse{
+            200, R"(<div class="tgme_page_title">Hot Group</div><div class="tgme_page_extra">400 members, 20 online</div><a class="tgme_action_button_new">Join Group</a>)", ""
+        };
+
+        AutoRunner runner(auto_mock);
+        AutoOptions auto_opts;
+        auto_opts.autonomous_discovery = true;
+        auto_opts.cycles = 2;
+        auto_opts.interval_sec = 0;
+        auto_opts.output_file = test_out;
+        auto_opts.state_file = test_state;
+        auto_opts.base_options.source = "arctic-shift";
+        auto_opts.base_options.max_pages = 1;
+        auto_opts.base_options.request_delay_ms = 0;
+
+        AutoSummary sum = runner.run(auto_opts);
+        check(sum.cycles_completed == 2, "AutoRunner completed 2 autonomous cycles");
+        check(sum.total_new_links_saved == 3, "AutoRunner saved 3 unique groups across global stream, seeded sub, and pivoted hot sub");
+
+        std::ifstream ifs(test_out);
+        std::string contents((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        ifs.close();
+        check(contents.find("https://t.me/+AutoGlobalGroup1 | 200 | 10") != std::string::npos,
+              "AutoRunner output file includes global stream group with counts");
+        check(contents.find("https://t.me/+HotSubGroup3 | 400 | 20") != std::string::npos,
+              "AutoRunner pivoted to HotSubFromGlobal on cycle 2 and saved its group");
+
+        fs::remove(test_out);
+        fs::remove(test_state);
     }
 }
 

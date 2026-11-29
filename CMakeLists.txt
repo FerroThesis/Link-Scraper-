@@ -13,6 +13,8 @@ add_library(scraper_core STATIC
     src/deobfuscator.cpp
     src/telegram_classifier.cpp
     src/reddit_scraper.cpp
+    src/output_writer.cpp
+    src/auto_runner.cpp
 )
 
 target_include_directories(scraper_core

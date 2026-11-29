@@ -5,6 +5,8 @@
 #include "link_scraper/json.hpp"
 #include "link_scraper/telegram_classifier.hpp"
 
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -32,6 +34,10 @@ struct ScrapeOptions {
     std::string reddit_client_id;         // Optional Reddit OAuth2 app client ID
     std::string reddit_client_secret;     // Optional Reddit OAuth2 app client secret
     std::string reddit_bearer_token;      // Optional pre-acquired Reddit OAuth2 bearer token
+    std::int64_t archive_before_ts = 0;   // Optional starting created_utc cursor (paginate older than this)
+    std::int64_t archive_after_ts = 0;    // Optional lower created_utc bound (for catching new comments)
+    std::unordered_map<std::string, VerificationResult>* shared_verify_cache = nullptr;
+    const std::atomic<bool>* stop_flag = nullptr;
     ProgressCallback on_progress;         // Optional progress callback (0..100, stage text)
 };
 
@@ -62,7 +68,10 @@ struct ScrapeReport {
     int comments_scanned = 0;
     int raw_candidates_found = 0;
     int filtered_non_group = 0;
+    std::int64_t next_before_ts = 0;      // Oldest created_utc reached in archive pagination
+    std::int64_t newest_created_utc = 0;  // Newest created_utc observed in archive items
     std::vector<std::string> discovered_subreddits;
+    std::vector<std::string> candidate_subreddits;  // Subreddits where Telegram links appeared
     std::vector<GroupLinkResult> results;
     std::vector<std::string> warnings;
 };
