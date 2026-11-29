@@ -39,7 +39,7 @@ void print_usage(const char* prog) {
               << "      --no-verify             Skip live t.me group verification (use static filters only)\n"
               << "      --include-unverified    Keep links whose t.me preview type is unknown\n"
               << "      --delay-ms <n>          Delay between API requests in ms (default: 500)\n"
-              << "      --source <mode>         Source: auto, arctic-shift, pullpush, reddit (default: auto)\n"
+              << "      --source <mode>         Source: auto (Arctic Shift), arctic-shift, reddit (default: auto)\n"
               << "      --client-id <id>        Reddit OAuth2 client ID (or REDDIT_CLIENT_ID env var)\n"
               << "      --client-secret <sec>   Reddit OAuth2 client secret (or REDDIT_CLIENT_SECRET)\n"
               << "      --token <bearer>        Pre-acquired Reddit OAuth2 bearer token (or REDDIT_BEARER_TOKEN)\n"

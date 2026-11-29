@@ -574,8 +574,7 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
 
     bool use_reddit_direct = (options.source == "reddit") ||
                              (options.source == "auto" && !bearer.empty());
-    bool use_pullpush = (options.source == "pullpush") ||
-                        (options.source == "auto" && bearer.empty());
+    bool use_pullpush = (options.source == "pullpush");
     bool use_arctic_shift = (options.source == "arctic-shift") ||
                             (options.source == "auto" && bearer.empty());
 

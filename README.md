@@ -29,29 +29,26 @@ ctest --test-dir build --output-on-failure
 
 ## Usage
 
-By default (`--source auto`), `link_scraper` searches **PullPush** (Pushshift-compatible) and **Arctic Shift** (`arctic-shift.photon-reddit.com`) without requiring any Reddit API keys. If `REDDIT_CLIENT_ID` and `REDDIT_CLIENT_SECRET` are set, it uses `oauth.reddit.com`.
+By default (`--source auto`), `link_scraper` uses **Arctic Shift** (`arctic-shift.photon-reddit.com`) exclusively without requiring any Reddit API keys. If `REDDIT_CLIENT_ID` and `REDDIT_CLIENT_SECRET` are set, it uses `oauth.reddit.com`.
 
 All matched group links are automatically saved to `output.txt` (or a custom path via `-o`, supporting `.txt`, `.csv`, or `.json`) with `link`, `members`, and `members online`.
 
 ```powershell
-# Search across ALL of Reddit (PullPush global + Arctic Shift global comment stream + Telegram directories)
+# Search across ALL of Reddit (Arctic Shift global comment stream) and write to output.txt
 .\build\link_scraper.exe "python" -v
 
 # Scan ALL of Reddit for any Telegram group links without a keyword filter
 .\build\link_scraper.exe --global --max-pages 50 -v
 
 # Save results to a custom CSV or JSON file
-.\build\link_scraper.exe -q "python" -r TelegramGroups --source arctic-shift -o groups.csv
-.\build\link_scraper.exe -q "python" -r TelegramGroups --source arctic-shift -o groups.json
+.\build\link_scraper.exe -q "python" -r TelegramGroups --include-posts -o groups.csv
+.\build\link_scraper.exe -q "python" -r TelegramGroups --include-posts -o groups.json
 
 # Focus on comments: default scans up to 20 comment pages (2,000 comments); raise with --max-pages
-.\build\link_scraper.exe -r InfluencerNSFW_global --source arctic-shift --max-pages 50 -v
+.\build\link_scraper.exe -r InfluencerNSFW_global --max-pages 50 -v
 
 # Query Arctic Shift specifically on a subreddit with a keyword
-.\build\link_scraper.exe -q "python" -r TelegramGroups --source arctic-shift -v
-
-# Query PullPush (Pushshift) directly
-.\build\link_scraper.exe -q "rust" --source pullpush -v
+.\build\link_scraper.exe -q "python" -r TelegramGroups --include-posts -v
 
 # Search multiple subreddits and output JSON
 .\build\link_scraper.exe -q "c++" -r cpp -r TelegramGroups -n 10 --json

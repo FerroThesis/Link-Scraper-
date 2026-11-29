@@ -27,7 +27,7 @@ struct ScrapeOptions {
     bool verify_groups = true;            // Verify via t.me preview page that target is a Group
     bool include_unverified = false;      // When verify_groups=true, keep Unknown targets if true
     int request_delay_ms = 500;           // Polite delay between API requests
-    std::string source = "auto";          // "auto", "arctic-shift", "pullpush", or "reddit"
+    std::string source = "auto";          // "auto" (Arctic Shift, or Reddit OAuth if creds set), "arctic-shift", "reddit", or "pullpush"
     std::string reddit_client_id;         // Optional Reddit OAuth2 app client ID
     std::string reddit_client_secret;     // Optional Reddit OAuth2 app client secret
     std::string reddit_bearer_token;      // Optional pre-acquired Reddit OAuth2 bearer token
