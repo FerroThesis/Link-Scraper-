@@ -21,6 +21,7 @@ struct ScrapeOptions {
     std::string time_filter = "all";      // hour, day, week, month, year, all
     int max_posts = 20;                   // Max Reddit posts to crawl comment trees for
     int max_pages = 20;                   // Max comment pages (100 comments/page) to scan per subreddit
+    int max_subreddits = 6;               // Max matching subreddits to discover in global keyword mode
     int max_results = 25;                 // Max final group links to return
     bool include_posts = false;           // Also paginate posts in subreddit-only archive scans
     bool include_directories = false;     // Also query TelegramGroups/Telegram/TelegramChannels in global search
@@ -61,6 +62,7 @@ struct ScrapeReport {
     int comments_scanned = 0;
     int raw_candidates_found = 0;
     int filtered_non_group = 0;
+    std::vector<std::string> discovered_subreddits;
     std::vector<GroupLinkResult> results;
     std::vector<std::string> warnings;
 };
@@ -79,7 +81,8 @@ public:
         const JsonValue& root,
         const ScrapeOptions& options,
         int progress_base = 0,
-        int progress_span = 100);
+        int progress_span = 100,
+        const std::vector<std::string>& matched_subreddits = {});
 
 private:
     struct PostContext {

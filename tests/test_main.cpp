@@ -738,6 +738,60 @@ void test_oauth_and_arctic_shift_formats() {
                   retry_report.results[0].telegram_url == "https://t.me/+RecoveredGroup429",
               "429 retry recovery extracted group link from retried page 2");
     }
+
+    // Keyword -> subreddit discovery -> comment scanning on matched subreddits
+    {
+        MockHttpClient disc_mock;
+        disc_mock.routes["https://arctic-shift.photon-reddit.com/api/subreddits/search?subreddit_prefix=annashumate&limit=25"] = HttpResponse{
+            200,
+            R"({"data":[{"display_name":"annashumateeeee","title":"Anna Shumate","public_description":"","subscribers":5000,"_meta":{"num_comments":250}}]})",
+            ""
+        };
+        disc_mock.routes["https://arctic-shift.photon-reddit.com/api/subreddits/search?subreddit_prefix=anna_shumate&limit=25"] = HttpResponse{
+            200, R"({"data":[]})", ""
+        };
+        disc_mock.routes["https://arctic-shift.photon-reddit.com/api/subreddits/search?subreddit_prefix=anna&limit=100"] = HttpResponse{
+            200,
+            R"({"data":[{"display_name":"Annabananaxdddd","title":"Anna Shumate Fan Sub","public_description":"Community","subscribers":9000,"_meta":{"num_comments":400}}]})",
+            ""
+        };
+        disc_mock.routes["https://arctic-shift.photon-reddit.com/api/subreddits/search?subreddit_prefix=shumate&limit=50"] = HttpResponse{
+            200, R"({"data":[]})", ""
+        };
+        disc_mock.routes["https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=annashumateeeee&limit=100"] = HttpResponse{
+            200,
+            R"({"data":[{"id":"dc1","subreddit":"annashumateeeee","body":"New link: t[.]me/+DiscoveredGroup1","author":"u1","score":5}]})",
+            ""
+        };
+        disc_mock.routes["https://arctic-shift.photon-reddit.com/api/comments/search?subreddit=Annabananaxdddd&limit=100"] = HttpResponse{
+            200,
+            R"({"data":[{"id":"dc2","subreddit":"Annabananaxdddd","body":"Backup: https://t.me/+DiscoveredGroup2","author":"u2","score":7}]})",
+            ""
+        };
+        disc_mock.routes["https://t.me/+DiscoveredGroup1"] = HttpResponse{
+            200,
+            R"(<div class="tgme_page_title">VIP Lounge</div><div class="tgme_page_extra">800 members, 40 online</div><a class="tgme_action_button_new">Join Group</a>)",
+            ""
+        };
+        disc_mock.routes["https://t.me/+DiscoveredGroup2"] = HttpResponse{
+            200,
+            R"(<div class="tgme_page_title">Fan Chat</div><div class="tgme_page_extra">120 members, 3 online</div><a class="tgme_action_button_new">Join Group</a>)",
+            ""
+        };
+
+        RedditScraper disc_scraper(disc_mock);
+        ScrapeOptions disc_opts;
+        disc_opts.query = "anna shumate";
+        disc_opts.source = "arctic-shift";
+        disc_opts.max_pages = 2;
+        disc_opts.request_delay_ms = 0;
+
+        ScrapeReport disc_report = disc_scraper.search(disc_opts);
+        check(disc_report.discovered_subreddits.size() == 2,
+              "Keyword search discovered 2 matching subreddits");
+        check(disc_report.results.size() == 2,
+              "Scanned comments of discovered subreddits and returned both verified group links");
+    }
 }
 
 }  // namespace

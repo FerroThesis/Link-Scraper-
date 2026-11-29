@@ -33,6 +33,7 @@ void print_usage(const char* prog) {
               << "  -t, --time <window>         Time filter: hour, day, week, month, year, all (default: all)\n"
               << "  -p, --max-posts <n>         Max Reddit threads to crawl comments from (default: 20)\n"
               << "      --max-pages <n>         Max comment pages of 100 items to scan (default: 20 = 2,000 comments)\n"
+              << "      --max-subreddits <n>    Max matching subreddits to scan in keyword mode (default: 6)\n"
               << "      --include-posts         Also scan archive post pages in subreddit-only mode\n"
               << "      --include-directories   Also search r/TelegramGroups, r/Telegram, r/TelegramChannels in global mode\n"
               << "  -n, --limit <n>             Max group links to return (default: 25)\n"
@@ -119,12 +120,18 @@ link_scraper::JsonValue build_json_report(const link_scraper::ScrapeReport& repo
         warn_arr.emplace_back(w);
     }
 
+    JsonArray disc_arr;
+    for (const auto& s : report.discovered_subreddits) {
+        disc_arr.emplace_back(s);
+    }
+
     JsonObject root;
     root.emplace("query", JsonValue(report.query));
     root.emplace("posts_scanned", JsonValue(report.posts_scanned));
     root.emplace("comments_scanned", JsonValue(report.comments_scanned));
     root.emplace("raw_candidates_found", JsonValue(report.raw_candidates_found));
     root.emplace("filtered_non_group", JsonValue(report.filtered_non_group));
+    root.emplace("discovered_subreddits", JsonValue(std::move(disc_arr)));
     root.emplace("results", JsonValue(std::move(results_arr)));
     root.emplace("warnings", JsonValue(std::move(warn_arr)));
 
@@ -210,6 +217,8 @@ int main(int argc, char** argv) {
                 options.max_posts = std::stoi(need_val(arg));
             } else if (arg == "--max-pages" || arg == "--pages") {
                 options.max_pages = std::stoi(need_val(arg));
+            } else if (arg == "--max-subreddits") {
+                options.max_subreddits = std::stoi(need_val(arg));
             } else if (arg == "--include-posts") {
                 options.include_posts = true;
             } else if (arg == "--include-directories") {
@@ -317,6 +326,14 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "Query: \"" << report.query << "\"\n";
+    if (!report.discovered_subreddits.empty()) {
+        std::cout << "Matched subreddits (" << report.discovered_subreddits.size() << "): ";
+        for (std::size_t i = 0; i < report.discovered_subreddits.size(); ++i) {
+            if (i > 0) std::cout << ", ";
+            std::cout << "r/" << report.discovered_subreddits[i];
+        }
+        std::cout << "\n";
+    }
     std::cout << "Scanned " << report.posts_scanned << " post(s) and "
               << report.comments_scanned << " comment(s) | "
               << "Candidates: " << report.raw_candidates_found

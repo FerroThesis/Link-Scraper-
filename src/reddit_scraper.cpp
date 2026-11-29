@@ -403,9 +403,16 @@ ScrapeReport RedditScraper::scan_json(
     const JsonValue& root,
     const ScrapeOptions& options,
     int progress_base,
-    int progress_span) {
+    int progress_span,
+    const std::vector<std::string>& matched_subreddits) {
     ScrapeReport report;
     report.query = options.query;
+    report.discovered_subreddits = matched_subreddits;
+
+    std::set<std::string> matched_sub_set;
+    for (const auto& s : matched_subreddits) {
+        matched_sub_set.insert(to_lower_ascii(s));
+    }
 
     auto emit_progress = [&](int rel_pct, std::string_view stage) {
         if (!options.on_progress) return;
@@ -504,6 +511,11 @@ ScrapeReport RedditScraper::scan_json(
         int reddit_hits = count_token_hits(cand.matched_snippet, query_tokens) * 3 +
                           count_token_hits(cand.reddit_post_title, query_tokens) * 2 +
                           count_token_hits(cand.reddit_subreddit, query_tokens);
+        bool from_matched_sub = !cand.reddit_subreddit.empty() &&
+                                matched_sub_set.count(to_lower_ascii(cand.reddit_subreddit)) > 0;
+        if (from_matched_sub) {
+            reddit_hits += 2;
+        }
 
         if (!query_tokens.empty() && group_hits == 0 && reddit_hits == 0) {
             continue;
@@ -867,7 +879,140 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
             return resp;
         };
 
-        if (global_mode) {
+        if (global_mode && has_query) {
+            // Discover subreddits matching the keyword via Arctic Shift /api/subreddits/search
+            // and scan all comments of those subreddits.
+            std::vector<std::string> q_tokens = tokenize_query(options.query);
+            std::string compact_q = strip_non_alnum_lower(options.query);
+
+            struct SubPrefixQuery {
+                std::string prefix;
+                int limit;
+            };
+            std::vector<SubPrefixQuery> prefix_queries;
+            std::set<std::string> seen_prefixes;
+            auto add_prefix = [&](std::string p, int limit) {
+                p = strip_non_alnum_lower(p);
+                // Preserve underscores if explicitly added
+                if (p.size() >= 3 && seen_prefixes.insert(p).second) {
+                    prefix_queries.push_back({std::move(p), limit});
+                }
+            };
+
+            add_prefix(compact_q, 25);
+            if (q_tokens.size() >= 2) {
+                std::string under;
+                for (std::size_t i = 0; i < q_tokens.size(); ++i) {
+                    if (i > 0) under.push_back('_');
+                    under.append(q_tokens[i]);
+                }
+                if (seen_prefixes.insert(under).second) {
+                    prefix_queries.push_back({under, 25});
+                }
+            }
+            if (!q_tokens.empty() && q_tokens[0].size() >= 3) {
+                add_prefix(q_tokens[0], 100);
+            }
+            if (q_tokens.size() >= 2) {
+                std::string longest;
+                for (std::size_t i = 1; i < q_tokens.size(); ++i) {
+                    if (q_tokens[i].size() > longest.size()) longest = q_tokens[i];
+                }
+                if (longest.size() >= 4) {
+                    add_prefix(longest, 50);
+                }
+            }
+
+            struct SubCandidate {
+                std::string name;
+                std::int64_t num_comments = 0;
+                std::int64_t subscribers = 0;
+                int match_rank = 0;
+            };
+            std::unordered_map<std::string, SubCandidate> found_subs;
+
+            for (std::size_t pi = 0; pi < prefix_queries.size(); ++pi) {
+                if (arctic_circuit_open) break;
+                const auto& pq = prefix_queries[pi];
+                std::string label = "Discovering subreddits for \"" + options.query + "\" (" +
+                                    std::to_string(pi + 1) + "/" + std::to_string(prefix_queries.size()) + ")";
+                report_pct(std::min(20, static_cast<int>(((pi + 1) * 18) / std::max<std::size_t>(1, prefix_queries.size()))),
+                           label + "...");
+                std::string sub_url =
+                    "https://arctic-shift.photon-reddit.com/api/subreddits/search?subreddit_prefix=" +
+                    url_encode(pq.prefix) + "&limit=" + std::to_string(pq.limit);
+                HttpResponse s_resp = arctic_get_adaptive(sub_url, label);
+                if (!s_resp.ok()) continue;
+
+                try {
+                    JsonValue parsed = JsonValue::parse(s_resp.body);
+                    const JsonValue& data = parsed.get("data");
+                    if (!data.is_array()) continue;
+                    for (const auto& item : data.as_array()) {
+                        const std::string& dname = item.get("display_name").as_string();
+                        if (dname.empty()) continue;
+                        const std::string& stitle = item.get("title").as_string();
+                        const std::string& sdesc = item.get("public_description").as_string();
+
+                        std::int64_t ncomments = 1;
+                        if (item.contains("_meta") && item.get("_meta").contains("num_comments")) {
+                            ncomments = item.get("_meta").get("num_comments").as_int(0);
+                        }
+                        if (ncomments <= 0) continue;
+
+                        std::string combined = dname + " " + stitle + " " + sdesc;
+                        int token_hits = count_token_hits(combined, q_tokens);
+                        bool compact_hit = !compact_q.empty() &&
+                                           strip_non_alnum_lower(combined).find(compact_q) != std::string::npos;
+                        int required_hits = q_tokens.size() <= 3 ? static_cast<int>(q_tokens.size()) : 2;
+                        if (!compact_hit && token_hits < required_hits) continue;
+
+                        int rank = 0;
+                        std::string dname_compact = strip_non_alnum_lower(dname);
+                        if (!compact_q.empty() && dname_compact.find(compact_q) != std::string::npos) {
+                            rank += 3;
+                        }
+                        if (count_token_hits(dname, q_tokens) >= required_hits) {
+                            rank += 2;
+                        }
+                        rank += token_hits;
+
+                        std::string key = to_lower_ascii(dname);
+                        auto it = found_subs.find(key);
+                        std::int64_t subs_count = item.get("subscribers").as_int(0);
+                        if (it == found_subs.end() || rank > it->second.match_rank) {
+                            found_subs[key] = SubCandidate{dname, ncomments, subs_count, rank};
+                        }
+                    }
+                } catch (const JsonParseError&) {}
+            }
+
+            std::vector<SubCandidate> ranked_subs;
+            ranked_subs.reserve(found_subs.size());
+            for (const auto& [k, sc] : found_subs) {
+                ranked_subs.push_back(sc);
+            }
+            std::sort(ranked_subs.begin(), ranked_subs.end(),
+                      [](const SubCandidate& a, const SubCandidate& b) {
+                          if (a.match_rank != b.match_rank) return a.match_rank > b.match_rank;
+                          if (a.num_comments != b.num_comments) return a.num_comments > b.num_comments;
+                          return a.subscribers > b.subscribers;
+                      });
+
+            int max_subs = std::max(1, options.max_subreddits);
+            for (int i = 0; i < static_cast<int>(ranked_subs.size()) && i < max_subs; ++i) {
+                report.discovered_subreddits.push_back(ranked_subs[i].name);
+                fallback_fast_scan_subs.insert(ranked_subs[i].name);
+            }
+
+            if (report.discovered_subreddits.empty()) {
+                fallback_fast_scan_subs.insert("");
+                advance_search_progress("No matching subreddit found; scanning global Reddit comments...");
+            } else {
+                advance_search_progress("Found " + std::to_string(report.discovered_subreddits.size()) +
+                                        " matching subreddit(s)...");
+            }
+        } else if (global_mode) {
             fallback_fast_scan_subs.insert("");
             advance_search_progress("Preparing global Reddit comment scan...");
         }
@@ -1056,8 +1201,13 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
                                 if (!is_comments) {
                                     const std::string& pid = item.get("id").as_string();
                                     const std::string& title = item.get("title").as_string();
+                                    bool sub_discovered = !is_global_sub &&
+                                                          std::find(report.discovered_subreddits.begin(),
+                                                                    report.discovered_subreddits.end(),
+                                                                    sub) != report.discovered_subreddits.end();
                                     if (!pid.empty() &&
-                                        (!has_query || count_token_hits(title, tokenize_query(options.query)) > 0)) {
+                                        (!has_query || sub_discovered ||
+                                         count_token_hits(title, tokenize_query(options.query)) > 0)) {
                                         if (has_query || item.get("num_comments").as_int(0) > 0) {
                                             post_ids_to_crawl.insert(pid);
                                         }
@@ -1076,8 +1226,13 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
                 }
             };
 
-            if (!is_global_sub && (has_query || options.include_posts)) {
-                paginate_fast(false, options.include_posts ? pages : 1);
+            if (!is_global_sub && options.include_posts) {
+                paginate_fast(false, pages);
+            } else if (!is_global_sub && has_query &&
+                       std::find(report.discovered_subreddits.begin(),
+                                 report.discovered_subreddits.end(),
+                                 sub) == report.discovered_subreddits.end()) {
+                paginate_fast(false, 1);
             }
             paginate_fast(true, pages);
         }
@@ -1134,7 +1289,8 @@ ScrapeReport RedditScraper::search(const ScrapeOptions& options) {
         root_list.emplace_back(std::move(archive_obj));
     }
 
-    ScrapeReport final_report = scan_json(JsonValue(std::move(root_list)), options, 65, 35);
+    ScrapeReport final_report = scan_json(
+        JsonValue(std::move(root_list)), options, 65, 35, report.discovered_subreddits);
     final_report.warnings.insert(
         final_report.warnings.end(),
         report.warnings.begin(),

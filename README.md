@@ -34,8 +34,12 @@ By default (`--source auto`), `link_scraper` uses **Arctic Shift** (`arctic-shif
 All matched group links are automatically saved to `output.txt` (or a custom path via `-o`, supporting `.txt`, `.csv`, or `.json`) with `link`, `members`, and `members online`.
 
 ```powershell
-# Search across ALL of Reddit (Arctic Shift global comment stream) and write to output.txt
-.\build\link_scraper.exe "python" -v
+# Keyword search: automatically discovers matching subreddits (e.g. r/Anna_Shumatepics, r/annashumateeeee)
+# and scans all comments inside those subreddits
+.\build\link_scraper.exe "anna shumate" -v
+
+# Customize how many matching subreddits (--max-subreddits) and comment pages (--max-pages) to scan
+.\build\link_scraper.exe "anna shumate" --max-subreddits 10 --max-pages 50 -v
 
 # Scan ALL of Reddit for any Telegram group links without a keyword filter
 .\build\link_scraper.exe --global --max-pages 50 -v
